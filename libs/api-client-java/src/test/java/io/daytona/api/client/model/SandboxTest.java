@@ -327,4 +327,12 @@ public class SandboxTest {
         // TODO: test toolboxProxyUrl
     }
 
+    /**
+     * Test the property 'signingKey'
+     */
+    @Test
+    public void signingKeyTest() {
+        // TODO: test signingKey
+    }
+
 }

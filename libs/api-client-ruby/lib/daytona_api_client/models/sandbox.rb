@@ -120,6 +120,9 @@ module DaytonaApiClient
     # The toolbox proxy URL for the sandbox
     attr_accessor :toolbox_proxy_url
 
+    # Sandbox signing key for creating pre-signed URLs (e.g. file download/upload). Stable across sandbox restarts; rotating it invalidates all previously issued signatures.
+    attr_accessor :signing_key
+
     class EnumAttributeValidator
       attr_reader :datatype
       attr_reader :allowable_values
@@ -179,7 +182,8 @@ module DaytonaApiClient
         :'daemon_version' => :'daemonVersion',
         :'runner_id' => :'runnerId',
         :'linked_sandbox_id' => :'linkedSandboxId',
-        :'toolbox_proxy_url' => :'toolboxProxyUrl'
+        :'toolbox_proxy_url' => :'toolboxProxyUrl',
+        :'signing_key' => :'signingKey'
       }
     end
 
@@ -230,7 +234,8 @@ module DaytonaApiClient
         :'daemon_version' => :'String',
         :'runner_id' => :'String',
         :'linked_sandbox_id' => :'String',
-        :'toolbox_proxy_url' => :'String'
+        :'toolbox_proxy_url' => :'String',
+        :'signing_key' => :'String'
       }
     end
 
@@ -429,6 +434,12 @@ module DaytonaApiClient
       else
         self.toolbox_proxy_url = nil
       end
+
+      if attributes.key?(:'signing_key')
+        self.signing_key = attributes[:'signing_key']
+      else
+        self.signing_key = nil
+      end
     end
 
     # Show invalid properties with the reasons. Usually used together with valid?
@@ -492,6 +503,10 @@ module DaytonaApiClient
         invalid_properties.push('invalid value for "toolbox_proxy_url", toolbox_proxy_url cannot be nil.')
       end
 
+      if @signing_key.nil?
+        invalid_properties.push('invalid value for "signing_key", signing_key cannot be nil.')
+      end
+
       invalid_properties
     end
 
@@ -517,6 +532,7 @@ module DaytonaApiClient
       sandbox_class_validator = EnumAttributeValidator.new('String', ["linux-vm", "container", "android", "windows", "unknown_default_open_api"])
       return false unless sandbox_class_validator.valid?(@sandbox_class)
       return false if @toolbox_proxy_url.nil?
+      return false if @signing_key.nil?
       true
     end
 
@@ -680,6 +696,16 @@ module DaytonaApiClient
       @toolbox_proxy_url = toolbox_proxy_url
     end
 
+    # Custom attribute writer method with validation
+    # @param [Object] signing_key Value to be assigned
+    def signing_key=(signing_key)
+      if signing_key.nil?
+        fail ArgumentError, 'signing_key cannot be nil'
+      end
+
+      @signing_key = signing_key
+    end
+
     # Checks equality by comparing each attribute.
     # @param [Object] Object to be compared
     def ==(o)
@@ -719,7 +745,8 @@ module DaytonaApiClient
           daemon_version == o.daemon_version &&
           runner_id == o.runner_id &&
           linked_sandbox_id == o.linked_sandbox_id &&
-          toolbox_proxy_url == o.toolbox_proxy_url
+          toolbox_proxy_url == o.toolbox_proxy_url &&
+          signing_key == o.signing_key
     end
 
     # @see the `==` method
@@ -731,7 +758,7 @@ module DaytonaApiClient
     # Calculates hash code according to all attributes.
     # @return [Integer] Hash code
     def hash
-      [id, organization_id, name, snapshot, user, env, labels, public, network_block_all, network_allow_list, target, cpu, gpu, gpu_type, memory, disk, state, desired_state, error_reason, recoverable, backup_state, backup_created_at, auto_stop_interval, auto_archive_interval, auto_delete_interval, volumes, build_info, created_at, updated_at, last_activity_at, sandbox_class, daemon_version, runner_id, linked_sandbox_id, toolbox_proxy_url].hash
+      [id, organization_id, name, snapshot, user, env, labels, public, network_block_all, network_allow_list, target, cpu, gpu, gpu_type, memory, disk, state, desired_state, error_reason, recoverable, backup_state, backup_created_at, auto_stop_interval, auto_archive_interval, auto_delete_interval, volumes, build_info, created_at, updated_at, last_activity_at, sandbox_class, daemon_version, runner_id, linked_sandbox_id, toolbox_proxy_url, signing_key].hash
     end
 
     # Builds the object from hash

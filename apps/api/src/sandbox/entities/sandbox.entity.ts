@@ -224,6 +224,15 @@ export class Sandbox {
   @Column({ type: 'character varying' })
   authToken = nanoid(32).toLowerCase()
 
+  // General-purpose HMAC key for signed sandbox URLs (currently pre-signed file
+  // URLs). Unlike authToken it is NOT rotated on start/stop, so signatures stay
+  // valid across restarts. Rotated only via the dedicated rotate endpoint, which
+  // invalidates every previously issued signature. Each signing purpose MUST use
+  // a distinct domain label in its canonical string (e.g. "v1:files:...") so
+  // signatures can never be replayed across purposes.
+  @Column({ type: 'character varying' })
+  signingKey = nanoid(32).toLowerCase()
+
   @ManyToOne(() => BuildInfo, (buildInfo) => buildInfo.sandboxes, {
     nullable: true,
   })

@@ -311,6 +311,13 @@ export class SandboxDto {
   })
   toolboxProxyUrl: string
 
+  @ApiProperty({
+    description:
+      'Sandbox signing key for creating pre-signed URLs (e.g. file download/upload). Stable across sandbox restarts; rotating it invalidates all previously issued signatures.',
+    example: 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6',
+  })
+  signingKey: string
+
   static fromSandbox(sandbox: Sandbox, toolboxProxyUrl: string): SandboxDto {
     return {
       id: sandbox.id,
@@ -358,6 +365,7 @@ export class SandboxDto {
       runnerId: sandbox.runnerId,
       linkedSandboxId: sandbox.linkedSandboxId ?? undefined,
       toolboxProxyUrl,
+      signingKey: sandbox.signingKey,
     }
   }
 

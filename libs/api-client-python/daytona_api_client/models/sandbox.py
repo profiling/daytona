@@ -70,8 +70,9 @@ class Sandbox(BaseModel):
     runner_id: Optional[StrictStr] = Field(default=None, description="The runner ID of the sandbox", serialization_alias="runnerId")
     linked_sandbox_id: Optional[StrictStr] = Field(default=None, description="ID of the sandbox this sandbox is linked to. When set, the sandbox is co-located on the same runner as the linked sandbox.", serialization_alias="linkedSandboxId")
     toolbox_proxy_url: StrictStr = Field(description="The toolbox proxy URL for the sandbox", serialization_alias="toolboxProxyUrl")
+    signing_key: StrictStr = Field(description="Sandbox signing key for creating pre-signed URLs (e.g. file download/upload). Stable across sandbox restarts; rotating it invalidates all previously issued signatures.", serialization_alias="signingKey")
     additional_properties: Dict[str, Any] = {}
-    __properties: ClassVar[List[str]] = ["id", "organizationId", "name", "snapshot", "user", "env", "labels", "public", "networkBlockAll", "networkAllowList", "target", "cpu", "gpu", "gpuType", "memory", "disk", "state", "desiredState", "errorReason", "recoverable", "backupState", "backupCreatedAt", "autoStopInterval", "autoArchiveInterval", "autoDeleteInterval", "volumes", "buildInfo", "createdAt", "updatedAt", "lastActivityAt", "sandboxClass", "daemonVersion", "runnerId", "linkedSandboxId", "toolboxProxyUrl"]
+    __properties: ClassVar[List[str]] = ["id", "organizationId", "name", "snapshot", "user", "env", "labels", "public", "networkBlockAll", "networkAllowList", "target", "cpu", "gpu", "gpuType", "memory", "disk", "state", "desiredState", "errorReason", "recoverable", "backupState", "backupCreatedAt", "autoStopInterval", "autoArchiveInterval", "autoDeleteInterval", "volumes", "buildInfo", "createdAt", "updatedAt", "lastActivityAt", "sandboxClass", "daemonVersion", "runnerId", "linkedSandboxId", "toolboxProxyUrl", "signingKey"]
 
     model_config = ConfigDict(
         populate_by_name=True,
@@ -174,7 +175,8 @@ class Sandbox(BaseModel):
             "daemon_version": obj.get("daemonVersion"),
             "runner_id": obj.get("runnerId"),
             "linked_sandbox_id": obj.get("linkedSandboxId"),
-            "toolbox_proxy_url": obj.get("toolboxProxyUrl")
+            "toolbox_proxy_url": obj.get("toolboxProxyUrl"),
+            "signing_key": obj.get("signingKey")
         })
         # store additional fields in additional_properties
         for _key in obj.keys():

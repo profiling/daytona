@@ -353,6 +353,11 @@ public class Sandbox {
   @javax.annotation.Nonnull
   private String toolboxProxyUrl;
 
+  public static final String SERIALIZED_NAME_SIGNING_KEY = "signingKey";
+  @SerializedName(SERIALIZED_NAME_SIGNING_KEY)
+  @javax.annotation.Nonnull
+  private String signingKey;
+
   public Sandbox() {
   }
 
@@ -1044,6 +1049,25 @@ public class Sandbox {
     this.toolboxProxyUrl = toolboxProxyUrl;
   }
 
+
+  public Sandbox signingKey(@javax.annotation.Nonnull String signingKey) {
+    this.signingKey = signingKey;
+    return this;
+  }
+
+  /**
+   * Sandbox signing key for creating pre-signed URLs (e.g. file download/upload). Stable across sandbox restarts; rotating it invalidates all previously issued signatures.
+   * @return signingKey
+   */
+  @javax.annotation.Nonnull
+  public String getSigningKey() {
+    return signingKey;
+  }
+
+  public void setSigningKey(@javax.annotation.Nonnull String signingKey) {
+    this.signingKey = signingKey;
+  }
+
   /**
    * A container for additional, undeclared properties.
    * This is a holder for any undeclared properties as specified with
@@ -1133,13 +1157,14 @@ public class Sandbox {
         Objects.equals(this.daemonVersion, sandbox.daemonVersion) &&
         Objects.equals(this.runnerId, sandbox.runnerId) &&
         Objects.equals(this.linkedSandboxId, sandbox.linkedSandboxId) &&
-        Objects.equals(this.toolboxProxyUrl, sandbox.toolboxProxyUrl)&&
+        Objects.equals(this.toolboxProxyUrl, sandbox.toolboxProxyUrl) &&
+        Objects.equals(this.signingKey, sandbox.signingKey)&&
         Objects.equals(this.additionalProperties, sandbox.additionalProperties);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(id, organizationId, name, snapshot, user, env, labels, _public, networkBlockAll, networkAllowList, target, cpu, gpu, gpuType, memory, disk, state, desiredState, errorReason, recoverable, backupState, backupCreatedAt, autoStopInterval, autoArchiveInterval, autoDeleteInterval, volumes, buildInfo, createdAt, updatedAt, lastActivityAt, sandboxClass, daemonVersion, runnerId, linkedSandboxId, toolboxProxyUrl, additionalProperties);
+    return Objects.hash(id, organizationId, name, snapshot, user, env, labels, _public, networkBlockAll, networkAllowList, target, cpu, gpu, gpuType, memory, disk, state, desiredState, errorReason, recoverable, backupState, backupCreatedAt, autoStopInterval, autoArchiveInterval, autoDeleteInterval, volumes, buildInfo, createdAt, updatedAt, lastActivityAt, sandboxClass, daemonVersion, runnerId, linkedSandboxId, toolboxProxyUrl, signingKey, additionalProperties);
   }
 
   @Override
@@ -1181,6 +1206,7 @@ public class Sandbox {
     sb.append("    runnerId: ").append(toIndentedString(runnerId)).append("\n");
     sb.append("    linkedSandboxId: ").append(toIndentedString(linkedSandboxId)).append("\n");
     sb.append("    toolboxProxyUrl: ").append(toIndentedString(toolboxProxyUrl)).append("\n");
+    sb.append("    signingKey: ").append(toIndentedString(signingKey)).append("\n");
     sb.append("    additionalProperties: ").append(toIndentedString(additionalProperties)).append("\n");
     sb.append("}");
     return sb.toString();
@@ -1200,10 +1226,10 @@ public class Sandbox {
 
   static {
     // a set of all properties/fields (JSON key names)
-    openapiFields = new HashSet<String>(Arrays.asList("id", "organizationId", "name", "snapshot", "user", "env", "labels", "public", "networkBlockAll", "networkAllowList", "target", "cpu", "gpu", "gpuType", "memory", "disk", "state", "desiredState", "errorReason", "recoverable", "backupState", "backupCreatedAt", "autoStopInterval", "autoArchiveInterval", "autoDeleteInterval", "volumes", "buildInfo", "createdAt", "updatedAt", "lastActivityAt", "sandboxClass", "daemonVersion", "runnerId", "linkedSandboxId", "toolboxProxyUrl"));
+    openapiFields = new HashSet<String>(Arrays.asList("id", "organizationId", "name", "snapshot", "user", "env", "labels", "public", "networkBlockAll", "networkAllowList", "target", "cpu", "gpu", "gpuType", "memory", "disk", "state", "desiredState", "errorReason", "recoverable", "backupState", "backupCreatedAt", "autoStopInterval", "autoArchiveInterval", "autoDeleteInterval", "volumes", "buildInfo", "createdAt", "updatedAt", "lastActivityAt", "sandboxClass", "daemonVersion", "runnerId", "linkedSandboxId", "toolboxProxyUrl", "signingKey"));
 
     // a set of required properties/fields (JSON key names)
-    openapiRequiredFields = new HashSet<String>(Arrays.asList("id", "organizationId", "name", "user", "env", "labels", "public", "networkBlockAll", "target", "cpu", "gpu", "memory", "disk", "toolboxProxyUrl"));
+    openapiRequiredFields = new HashSet<String>(Arrays.asList("id", "organizationId", "name", "user", "env", "labels", "public", "networkBlockAll", "target", "cpu", "gpu", "memory", "disk", "toolboxProxyUrl", "signingKey"));
   }
 
   /**
@@ -1317,6 +1343,9 @@ public class Sandbox {
       }
       if (!jsonObj.get("toolboxProxyUrl").isJsonPrimitive()) {
         throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "Expected the field `toolboxProxyUrl` to be a primitive type in the JSON string but got `%s`", jsonObj.get("toolboxProxyUrl").toString()));
+      }
+      if (!jsonObj.get("signingKey").isJsonPrimitive()) {
+        throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "Expected the field `signingKey` to be a primitive type in the JSON string but got `%s`", jsonObj.get("signingKey").toString()));
       }
   }
 

@@ -2615,6 +2615,23 @@ export class SandboxService {
     })
   }
 
+  async rotateSigningKey(sandboxIdOrName: string, organizationId?: string): Promise<Sandbox> {
+    const sandbox = await this.findOneByIdOrName(sandboxIdOrName, organizationId)
+
+    const updateData: Partial<Sandbox> = {
+      signingKey: nanoid(32).toLocaleLowerCase(),
+    }
+
+    const updatedSandbox = await this.sandboxRepository.update(sandbox.id, {
+      updateData,
+      entity: sandbox,
+    })
+
+    await this.redis.del(`preview:signing-key:${sandbox.id}`)
+
+    return updatedSandbox
+  }
+
   async updateLastActivityAt(sandboxId: string, lastActivityAt: Date): Promise<void> {
     await this.sandboxActivityService.updateLastActivityAt(sandboxId, lastActivityAt)
   }

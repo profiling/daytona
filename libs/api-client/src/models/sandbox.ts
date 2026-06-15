@@ -170,6 +170,10 @@ export interface Sandbox {
      * The toolbox proxy URL for the sandbox
      */
     'toolboxProxyUrl': string;
+    /**
+     * Sandbox signing key for creating pre-signed URLs (e.g. file download/upload). Stable across sandbox restarts; rotating it invalidates all previously issued signatures.
+     */
+    'signingKey': string;
 }
 
 export const SandboxBackupStateEnum = {

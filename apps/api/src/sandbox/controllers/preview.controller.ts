@@ -124,6 +124,37 @@ export class PreviewController {
     throw new NotFoundException(`Sandbox with ID ${sandboxId} not found`)
   }
 
+  @Get(':sandboxId/signing-key')
+  @ApiOperation({
+    summary: 'Get the file URL signing key for a sandbox',
+    operationId: 'getSigningKey',
+  })
+  @ApiParam({
+    name: 'sandboxId',
+    description: 'ID of the sandbox',
+    type: 'string',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'File URL signing key of the sandbox',
+    type: String,
+  })
+  @AuthStrategy(AuthStrategyType.API_KEY)
+  @UseGuards(ProxyAuthContextGuard)
+  async getSigningKey(@Param('sandboxId') sandboxId: string): Promise<string> {
+    const cacheKey = `preview:signing-key:${sandboxId}`
+    const cached = await this.redis.get(cacheKey)
+    if (cached) {
+      return cached
+    }
+    const sandbox = await this.sandboxService.findOne(sandboxId)
+    if (!sandbox || !sandbox.signingKey) {
+      throw new NotFoundException(`Sandbox with ID ${sandboxId} not found`)
+    }
+    await this.redis.setex(cacheKey, 60, sandbox.signingKey)
+    return sandbox.signingKey
+  }
+
   @Get(':sandboxId/access')
   @ApiOperation({
     summary: 'Check if user has access to the sandbox',

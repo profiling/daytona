@@ -34,6 +34,7 @@ from daytona_toolbox_api_client import (
 )
 
 from .._utils.errors import intercept_errors
+from .._utils.file_url_signing import build_signed_file_url
 from .._utils.otel_decorator import with_instrumentation
 from .._utils.timeout import http_timeout, with_timeout
 from ..common.daytona import CODE_TOOLBOX_LANGUAGE_LABEL
@@ -278,6 +279,72 @@ class Sandbox(SandboxDto):
         """
         self.labels = (self._sandbox_api.replace_labels(self.id, SandboxLabels(labels=labels))).labels
         return self.labels
+
+    @with_instrumentation()
+    def download_url(self, path: str, ttl_seconds: int | None = None) -> str:
+        """Creates a pre-signed URL for downloading a file from the Sandbox.
+
+        The URL is computed locally (no API call) and can be used by any HTTP client
+        without authentication headers. It stays valid across sandbox restarts, but
+        downloads only succeed while the sandbox is running. Rotating the signing key
+        invalidates all previously created URLs.
+
+        Args:
+            path (str): Path to the file in the Sandbox.
+            ttl_seconds (int | None): How long the URL stays valid, in seconds.
+                Defaults to 3600. Negative means the URL never expires.
+
+        Returns:
+            str: Pre-signed download URL.
+
+        Example:
+            ```python
+            url = sandbox.download_url("/home/user/report.pdf")
+            # curl <url> works without any auth headers
+            ```
+        """
+        return build_signed_file_url(
+            self.toolbox_proxy_url, self.id, "/files/download", "GET", path, self.signing_key, ttl_seconds
+        )
+
+    @with_instrumentation()
+    def upload_url(self, path: str, ttl_seconds: int | None = None) -> str:
+        """Creates a pre-signed URL for uploading a file to the Sandbox.
+
+        Send a POST request with the file as multipart/form-data to this URL.
+        The URL is computed locally (no API call) and can be used by any HTTP client
+        without authentication headers.
+
+        Args:
+            path (str): Destination path for the uploaded file in the Sandbox.
+            ttl_seconds (int | None): How long the URL stays valid, in seconds.
+                Defaults to 3600. Negative means the URL never expires.
+
+        Returns:
+            str: Pre-signed upload URL.
+
+        Example:
+            ```python
+            url = sandbox.upload_url("/home/user/incoming.bin")
+            ```
+        """
+        return build_signed_file_url(
+            self.toolbox_proxy_url, self.id, "/files/upload", "POST", path, self.signing_key, ttl_seconds
+        )
+
+    @intercept_errors(message_prefix="Failed to rotate signing key: ")
+    @with_instrumentation()
+    def rotate_signing_key(self) -> None:
+        """Rotates the sandbox signing key, invalidating all previously signed URLs.
+
+        Example:
+            ```python
+            sandbox.rotate_signing_key()
+            # all URLs created before this call now return 401
+            ```
+        """
+        sandbox = self._sandbox_api.rotate_signing_key(self.id)
+        self.__process_sandbox_dto(sandbox)
 
     @intercept_errors(message_prefix="Failed to start sandbox: ")
     @with_timeout()
@@ -849,6 +916,7 @@ class Sandbox(SandboxDto):
         self.updated_at: str | None = sandbox_dto.updated_at
         self.last_activity_at: str | None = sandbox_dto.last_activity_at
         self.toolbox_proxy_url: str = sandbox_dto.toolbox_proxy_url
+        self.signing_key: str | None = getattr(sandbox_dto, "signing_key", None)
 
         # Fields only present in the full SandboxDto (not returned by list results
         if isinstance(sandbox_dto, SandboxDto):

@@ -875,6 +875,37 @@ export class SandboxController {
     return this.sandboxService.toSandboxDto(sandbox)
   }
 
+  @Post(':sandboxIdOrName/signing-key/rotate')
+  @ApiOperation({
+    summary: 'Rotate the file URL signing key, invalidating all previously signed file URLs',
+    operationId: 'rotateSigningKey',
+  })
+  @ApiParam({
+    name: 'sandboxIdOrName',
+    description: 'ID or name of the sandbox',
+    type: 'string',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'File URL signing key has been successfully rotated',
+    type: SandboxDto,
+  })
+  @UseGuards(OrganizationAuthContextGuard, SandboxAccessGuard)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_SANDBOXES])
+  @Audit({
+    action: AuditAction.ROTATE_SIGNING_KEY,
+    targetType: AuditTarget.SANDBOX,
+    targetIdFromRequest: (req) => req.params.sandboxIdOrName,
+    targetIdFromResult: (result: SandboxDto) => result?.id,
+  })
+  async rotateSigningKey(
+    @IsOrganizationAuthContext() authContext: OrganizationAuthContext,
+    @Param('sandboxIdOrName') sandboxIdOrName: string,
+  ): Promise<SandboxDto> {
+    const sandbox = await this.sandboxService.rotateSigningKey(sandboxIdOrName, authContext.organizationId)
+    return this.sandboxService.toSandboxDto(sandbox)
+  }
+
   @Post(':sandboxId/last-activity')
   @ApiOperation({
     summary: 'Update sandbox last activity',

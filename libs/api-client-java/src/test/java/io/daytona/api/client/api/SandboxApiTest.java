@@ -532,6 +532,19 @@ public class SandboxApiTest {
     }
 
     /**
+     * Rotate the file URL signing key, invalidating all previously signed file URLs
+     *
+     * @throws ApiException if the Api call fails
+     */
+    @Test
+    public void rotateSigningKeyTest() throws ApiException {
+        String sandboxIdOrName = null;
+        String xDaytonaOrganizationID = null;
+        Sandbox response = api.rotateSigningKey(sandboxIdOrName, xDaytonaOrganizationID);
+        // TODO: test validations
+    }
+
+    /**
      * Set sandbox auto-archive interval
      *
      * @throws ApiException if the Api call fails

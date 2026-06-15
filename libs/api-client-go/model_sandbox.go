@@ -91,6 +91,8 @@ type Sandbox struct {
 	LinkedSandboxId *string `json:"linkedSandboxId,omitempty"`
 	// The toolbox proxy URL for the sandbox
 	ToolboxProxyUrl string `json:"toolboxProxyUrl"`
+	// Sandbox signing key for creating pre-signed URLs (e.g. file download/upload). Stable across sandbox restarts; rotating it invalidates all previously issued signatures.
+	SigningKey string `json:"signingKey"`
 	AdditionalProperties map[string]interface{}
 }
 
@@ -100,7 +102,7 @@ type _Sandbox Sandbox
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSandbox(id string, organizationId string, name string, user string, env map[string]string, labels map[string]string, public bool, networkBlockAll bool, target string, cpu float32, gpu float32, memory float32, disk float32, toolboxProxyUrl string) *Sandbox {
+func NewSandbox(id string, organizationId string, name string, user string, env map[string]string, labels map[string]string, public bool, networkBlockAll bool, target string, cpu float32, gpu float32, memory float32, disk float32, toolboxProxyUrl string, signingKey string) *Sandbox {
 	this := Sandbox{}
 	this.Id = id
 	this.OrganizationId = organizationId
@@ -116,6 +118,7 @@ func NewSandbox(id string, organizationId string, name string, user string, env 
 	this.Memory = memory
 	this.Disk = disk
 	this.ToolboxProxyUrl = toolboxProxyUrl
+	this.SigningKey = signingKey
 	return &this
 }
 
@@ -1135,6 +1138,30 @@ func (o *Sandbox) SetToolboxProxyUrl(v string) {
 	o.ToolboxProxyUrl = v
 }
 
+// GetSigningKey returns the SigningKey field value
+func (o *Sandbox) GetSigningKey() string {
+	if o == nil {
+		var ret string
+		return ret
+	}
+
+	return o.SigningKey
+}
+
+// GetSigningKeyOk returns a tuple with the SigningKey field value
+// and a boolean to check if the value has been set.
+func (o *Sandbox) GetSigningKeyOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return &o.SigningKey, true
+}
+
+// SetSigningKey sets field value
+func (o *Sandbox) SetSigningKey(v string) {
+	o.SigningKey = v
+}
+
 func (o Sandbox) MarshalJSON() ([]byte, error) {
 	toSerialize,err := o.ToMap()
 	if err != nil {
@@ -1222,6 +1249,7 @@ func (o Sandbox) ToMap() (map[string]interface{}, error) {
 		toSerialize["linkedSandboxId"] = o.LinkedSandboxId
 	}
 	toSerialize["toolboxProxyUrl"] = o.ToolboxProxyUrl
+	toSerialize["signingKey"] = o.SigningKey
 
 	for key, value := range o.AdditionalProperties {
 		toSerialize[key] = value
@@ -1249,6 +1277,7 @@ func (o *Sandbox) UnmarshalJSON(data []byte) (err error) {
 		"memory",
 		"disk",
 		"toolboxProxyUrl",
+		"signingKey",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -1313,6 +1342,7 @@ func (o *Sandbox) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "runnerId")
 		delete(additionalProperties, "linkedSandboxId")
 		delete(additionalProperties, "toolboxProxyUrl")
+		delete(additionalProperties, "signingKey")
 		o.AdditionalProperties = additionalProperties
 	}
 

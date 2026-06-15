@@ -275,6 +275,13 @@ func (p *Proxy) parseHost(host string) (targetPort string, sandboxIdOrSignedToke
 		return "", "", "", errors.New("host is required")
 	}
 
+	if p.config != nil {
+		targetPort, sandboxIdOrSignedToken, baseHost, ok, err := parseFlattenedPreviewHost(host, p.config.FlattenedPreviewDomainSuffix)
+		if ok || err != nil {
+			return targetPort, sandboxIdOrSignedToken, baseHost, err
+		}
+	}
+
 	// Split the host to extract the port and sandbox ID
 	parts := strings.Split(host, ".")
 	if len(parts) == 0 {
@@ -304,6 +311,46 @@ func (p *Proxy) parseHost(host string) (targetPort string, sandboxIdOrSignedToke
 	baseHost = strings.Join(parts[1:], ".")
 
 	return targetPort, sandboxIdOrSignedToken, baseHost, nil
+}
+
+func parseFlattenedPreviewHost(host string, suffix string) (targetPort string, sandboxId string, baseHost string, ok bool, err error) {
+	hostWithoutPort := stripTrailingPortFromDNSHost(host)
+	hostForParsing := strings.TrimSuffix(hostWithoutPort, ".")
+	normalizedHost := strings.ToLower(hostForParsing)
+	normalizedSuffix := strings.ToLower(strings.Trim(strings.TrimSpace(suffix), "."))
+	if normalizedSuffix == "" {
+		return "", "", "", false, nil
+	}
+
+	flattenedSuffix := "-" + normalizedSuffix
+	if !strings.HasSuffix(normalizedHost, flattenedSuffix) {
+		return "", "", "", false, nil
+	}
+
+	prefix := hostForParsing[:len(hostForParsing)-len(flattenedSuffix)]
+	targetPort, sandboxId, found := strings.Cut(prefix, "-")
+	if !found {
+		return "", "", "", true, errors.New("invalid flattened host format: port and sandbox ID not found")
+	}
+	if _, err := strconv.Atoi(targetPort); err != nil {
+		return "", "", "", true, fmt.Errorf("invalid port '%s': must be numeric", targetPort)
+	}
+	if sandboxId == "" {
+		return "", "", "", true, errors.New("invalid flattened host format: sandbox ID is empty")
+	}
+
+	return targetPort, sandboxId, normalizedSuffix, true, nil
+}
+
+func stripTrailingPortFromDNSHost(host string) string {
+	lastColon := strings.LastIndex(host, ":")
+	if lastColon == -1 || lastColon == len(host)-1 {
+		return host
+	}
+	if _, err := strconv.Atoi(host[lastColon+1:]); err != nil {
+		return host
+	}
+	return host[:lastColon]
 }
 
 // updateLastActivity updates the last activity timestamp for a sandbox.

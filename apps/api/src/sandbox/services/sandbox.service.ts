@@ -117,6 +117,7 @@ import { ListSandboxesResponseDto } from '../dto/list-sandboxes-response.dto'
 import { ListSandboxesQueryDto } from '../dto/list-sandboxes-query.dto'
 import { SANDBOX_SEARCH_ADAPTER } from '../constants/sandbox-tokens'
 import { SandboxSearchAdapter } from '../interfaces/sandbox-search.interface'
+import { buildPreviewUrl } from '../utils/preview-url.util'
 
 const DEFAULT_CPU = 1
 const DEFAULT_MEMORY = 1
@@ -1862,8 +1863,7 @@ export class SandboxService {
       throw new BadRequestError('Invalid port')
     }
 
-    const proxyDomain = this.configService.getOrThrow('proxy.domain')
-    const proxyProtocol = this.configService.getOrThrow('proxy.protocol')
+    const proxyTemplateUrl = this.configService.getOrThrow('proxy.templateUrl')
 
     const where: FindOptionsWhere<Sandbox> = {
       organizationId: organizationId,
@@ -1891,7 +1891,7 @@ export class SandboxService {
       throw new NotFoundException(`Sandbox with ID or name ${sandboxIdOrName} not found`)
     }
 
-    let url = `${proxyProtocol}://${port}-${sandbox.id}.${proxyDomain}`
+    let url = buildPreviewUrl(proxyTemplateUrl, port, sandbox.id)
 
     const region = await this.regionService.findOne(sandbox.region, true)
     if (region && region.proxyUrl) {
@@ -1920,8 +1920,7 @@ export class SandboxService {
       throw new BadRequestError('expiresInSeconds must be between 1 second and 24 hours')
     }
 
-    const proxyDomain = this.configService.getOrThrow('proxy.domain')
-    const proxyProtocol = this.configService.getOrThrow('proxy.protocol')
+    const proxyTemplateUrl = this.configService.getOrThrow('proxy.templateUrl')
 
     const where: FindOptionsWhere<Sandbox> = {
       organizationId: organizationId,
@@ -1954,7 +1953,7 @@ export class SandboxService {
     const lockKey = `sandbox:signed-preview-url-token:${port}:${token}`
     await this.redis.setex(lockKey, expiresInSeconds, sandbox.id)
 
-    let url = `${proxyProtocol}://${port}-${token}.${proxyDomain}`
+    let url = buildPreviewUrl(proxyTemplateUrl, port, token)
 
     const region = await this.regionService.findOne(sandbox.region, true)
     if (region && region.proxyUrl) {

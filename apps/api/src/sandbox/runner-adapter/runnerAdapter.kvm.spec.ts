@@ -5,12 +5,13 @@
 
 import * as http from 'http'
 import { AddressInfo } from 'net'
-import { NotImplementedException } from '@nestjs/common'
+import { BadRequestException, NotImplementedException } from '@nestjs/common'
 import { ModuleRef } from '@nestjs/core'
 import { RunnerAdapterFactory } from './runnerAdapter'
 import { KVM_RUNNER_API_VERSION, RunnerAdapterKvm } from './runnerAdapter.kvm'
 import { RunnerAdapterV0 } from './runnerAdapter.v0'
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
+import { RunnerService } from '../services/runner.service'
 import { Runner } from '../entities/runner.entity'
 import { Sandbox } from '../entities/sandbox.entity'
 import { SandboxClass } from '../enums/sandbox-class.enum'
@@ -523,6 +524,140 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       )
       await expect(adapter.recoverSandbox(sandbox)).rejects.toThrow(NotImplementedException)
       await expect(adapter.resizeSandbox(sandbox.id, 8, 16, 100)).rejects.toThrow(NotImplementedException)
+    })
+  })
+
+  describe('KVM runner registration & availabilityScore scheduling', () => {
+    function makeRunnerService(): RunnerService {
+      const configValues: Record<string, unknown> = {
+        'runnerScore.thresholds.availability': 10,
+        'runnerScore.weights.cpuUsage': 0.2,
+        'runnerScore.weights.memoryUsage': 0.2,
+        'runnerScore.weights.diskUsage': 0.15,
+        'runnerScore.weights.allocatedCpu': 0.15,
+        'runnerScore.weights.allocatedMemory': 0.15,
+        'runnerScore.weights.allocatedDisk': 0.1,
+        'runnerScore.weights.startedSandboxes': 0.05,
+        'runnerScore.targetValues.optimal.cpu': 0,
+        'runnerScore.targetValues.optimal.memory': 0,
+        'runnerScore.targetValues.optimal.disk': 0,
+        'runnerScore.targetValues.optimal.allocCpu': 0,
+        'runnerScore.targetValues.optimal.allocMem': 0,
+        'runnerScore.targetValues.optimal.allocDisk': 0,
+        'runnerScore.targetValues.optimal.startedSandboxes': 0,
+        'runnerScore.targetValues.critical.cpu': 100,
+        'runnerScore.targetValues.critical.memory': 100,
+        'runnerScore.targetValues.critical.disk': 100,
+        'runnerScore.targetValues.critical.allocCpu': 100,
+        'runnerScore.targetValues.critical.allocMem': 100,
+        'runnerScore.targetValues.critical.allocDisk': 100,
+        'runnerScore.targetValues.critical.startedSandboxes': 100,
+        'runnerScore.penalty.thresholds.cpu': 90,
+        'runnerScore.penalty.thresholds.cpuLoadAvg': 10,
+        'runnerScore.penalty.thresholds.memory': 90,
+        'runnerScore.penalty.thresholds.disk': 90,
+        'runnerScore.penalty.exponents.cpu': 0.2,
+        'runnerScore.penalty.exponents.cpuLoadAvg': 0.2,
+        'runnerScore.penalty.exponents.memory': 0.2,
+        'runnerScore.penalty.exponents.disk': 0.2,
+      }
+      const mockConfig = { getOrThrow: jest.fn((key: string) => configValues[key]) }
+      const mockRepo = { save: jest.fn(async (r: Runner) => r) }
+      const service = new RunnerService(
+        mockRepo as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        mockConfig as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      )
+      return service
+    }
+
+    it('rejects kvm-v1 registration with non-positive capacity or non-windows sandboxClass', async () => {
+      const service = makeRunnerService()
+
+      await expect(
+        service.create({
+          apiVersion: 'kvm-v1',
+          regionId: 'us',
+          name: 'kvm-bad-class',
+          apiUrl: baseUrl,
+          cpu: 16,
+          memoryGiB: 64,
+          diskGiB: 500,
+          sandboxClass: SandboxClass.CONTAINER,
+        }),
+      ).rejects.toThrow(BadRequestException)
+
+      await expect(
+        service.create({
+          apiVersion: 'kvm-v1',
+          regionId: 'us',
+          name: 'kvm-zero-cpu',
+          apiUrl: baseUrl,
+          cpu: 0,
+          memoryGiB: 64,
+          diskGiB: 500,
+          sandboxClass: SandboxClass.WINDOWS,
+        }),
+      ).rejects.toThrow(BadRequestException)
+    })
+
+    it('scores idle KVM runner above threshold, drops score when full, and guards against zero capacity NaN', () => {
+      const service = makeRunnerService() as any
+
+      const idleScore = service.calculateAvailabilityScore('kvm-1', {
+        cpuLoadAverage: 0,
+        cpuUsage: 0,
+        memoryUsage: 0,
+        diskUsage: 0,
+        allocatedCpu: 0,
+        allocatedMemoryGiB: 0,
+        allocatedDiskGiB: 0,
+        runnerCpu: 16,
+        runnerMemoryGiB: 64,
+        runnerDiskGiB: 500,
+        startedSandboxes: 0,
+      })
+      expect(Number.isFinite(idleScore)).toBe(true)
+      expect(idleScore).toBeGreaterThanOrEqual(10)
+
+      const fullScore = service.calculateAvailabilityScore('kvm-1', {
+        cpuLoadAverage: 0,
+        cpuUsage: 100,
+        memoryUsage: 100,
+        diskUsage: 100,
+        allocatedCpu: 16,
+        allocatedMemoryGiB: 64,
+        allocatedDiskGiB: 500,
+        runnerCpu: 16,
+        runnerMemoryGiB: 64,
+        runnerDiskGiB: 500,
+        startedSandboxes: 4,
+      })
+      expect(Number.isFinite(fullScore)).toBe(true)
+      expect(fullScore).toBeLessThan(idleScore)
+
+      const zeroCapScore = service.calculateAvailabilityScore('kvm-1', {
+        cpuLoadAverage: 0,
+        cpuUsage: 0,
+        memoryUsage: 0,
+        diskUsage: 0,
+        allocatedCpu: 0,
+        allocatedMemoryGiB: 0,
+        allocatedDiskGiB: 0,
+        runnerCpu: 0,
+        runnerMemoryGiB: 0,
+        runnerDiskGiB: 0,
+        startedSandboxes: 0,
+      })
+      expect(zeroCapScore).toBe(0)
     })
   })
 })

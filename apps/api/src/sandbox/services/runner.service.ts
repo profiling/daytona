@@ -131,6 +131,13 @@ export class RunnerService {
         if (createRunnerDto.sandboxClass && createRunnerDto.sandboxClass !== SandboxClass.WINDOWS) {
           throw new BadRequestException('KVM runners (kvm-v1) only support sandboxClass "windows"')
         }
+        if (
+          !(typeof createRunnerDto.cpu === 'number' && createRunnerDto.cpu > 0) ||
+          !(typeof createRunnerDto.memoryGiB === 'number' && createRunnerDto.memoryGiB > 0) ||
+          !(typeof createRunnerDto.diskGiB === 'number' && createRunnerDto.diskGiB > 0)
+        ) {
+          throw new BadRequestException('KVM runners (kvm-v1) require positive cpu, memoryGiB, and diskGiB')
+        }
         runner = new Runner({
           region: createRunnerDto.regionId,
           name: createRunnerDto.name,
@@ -1099,15 +1106,19 @@ export class RunnerService {
       params.allocatedCpu < 0 ||
       params.allocatedMemoryGiB < 0 ||
       params.allocatedDiskGiB < 0 ||
-      params.startedSandboxes < 0
+      params.startedSandboxes < 0 ||
+      !(params.runnerCpu > 0) ||
+      !(params.runnerMemoryGiB > 0) ||
+      !(params.runnerDiskGiB > 0)
     ) {
       this.logger.warn(
-        `Runner ${runnerId} has negative values for load, CPU, memory, disk, allocated CPU, allocated memory, allocated disk, or started sandboxes`,
+        `Runner ${runnerId} has invalid capacity or negative values for load, CPU, memory, disk, allocated resources, or started sandboxes`,
       )
       return 0
     }
 
-    return this.calculateTOPSISScore(params)
+    const score = this.calculateTOPSISScore(params)
+    return Number.isFinite(score) ? score : 0
   }
 
   private calculateTOPSISScore(params: AvailabilityScoreParams): number {

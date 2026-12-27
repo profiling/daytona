@@ -224,9 +224,9 @@ export class Runner {
     this.gpuType = null
     this.tags = params.tags ?? []
 
-    if (this.apiVersion === '0') {
+    if (this.apiVersion === '0' || this.apiVersion === 'kvm-v1') {
       if (!this.apiUrl) {
-        throw new Error('API URL is required for runner version 0')
+        throw new Error(`API URL is required for runner version ${this.apiVersion}`)
       }
       if (!this.proxyUrl) {
         this.proxyUrl = this.apiUrl

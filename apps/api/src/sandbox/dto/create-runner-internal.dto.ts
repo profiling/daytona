@@ -31,4 +31,23 @@ export type CreateRunnerV2InternalDto = {
   sandboxClass?: SandboxClass
 }
 
-export type CreateRunnerInternalDto = CreateRunnerV0InternalDto | CreateRunnerV2InternalDto
+export type CreateRunnerKvmV1InternalDto = {
+  apiUrl: string
+  proxyUrl?: string
+  domain?: string
+  cpu?: number
+  memoryGiB?: number
+  diskGiB?: number
+  regionId: string
+  name: string
+  apiKey?: string
+  apiVersion: 'kvm-v1'
+  appVersion?: string
+  tags?: string[]
+  sandboxClass?: SandboxClass
+}
+
+export type CreateRunnerInternalDto =
+  | CreateRunnerV0InternalDto
+  | CreateRunnerV2InternalDto
+  | CreateRunnerKvmV1InternalDto

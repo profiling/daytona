@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { IsNumber, IsOptional, IsString } from 'class-validator'
+import { IsEnum, IsNumber, IsOptional, IsString } from 'class-validator'
 import { ApiProperty, ApiSchema } from '@nestjs/swagger'
 import { CreateRunnerDto } from '../../sandbox/dto/create-runner.dto'
+import { SandboxClass } from '../../sandbox/enums/sandbox-class.enum'
 
 @ApiSchema({ name: 'AdminCreateRunner' })
 export class AdminCreateRunnerDto extends CreateRunnerDto {
@@ -16,10 +17,20 @@ export class AdminCreateRunnerDto extends CreateRunnerDto {
   @IsString()
   @ApiProperty({
     description: 'The api version of the runner to create',
-    pattern: '^(0|2)$',
+    pattern: '^(0|2|kvm-v1)$',
     example: '2',
   })
-  apiVersion: '0' | '2'
+  apiVersion: '0' | '2' | 'kvm-v1'
+
+  @ApiProperty({
+    required: false,
+    description: 'The sandbox class of the runner',
+    enum: SandboxClass,
+    example: SandboxClass.WINDOWS,
+  })
+  @IsEnum(SandboxClass)
+  @IsOptional()
+  sandboxClass?: SandboxClass
 
   @ApiProperty({
     required: false,

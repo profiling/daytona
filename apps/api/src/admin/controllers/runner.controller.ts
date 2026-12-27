@@ -92,6 +92,7 @@ export class AdminRunnerController {
       memoryGiB: createRunnerDto.memoryGiB,
       diskGiB: createRunnerDto.diskGiB,
       tags: createRunnerDto.tags,
+      sandboxClass: createRunnerDto.sandboxClass,
     })
 
     return CreateRunnerResponseDto.fromRunner(runner, apiKey)

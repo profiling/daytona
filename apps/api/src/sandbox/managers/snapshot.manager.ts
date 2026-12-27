@@ -547,6 +547,9 @@ export class SnapshotManager implements TrackableJobExecutions, OnApplicationShu
     destinationRef?: string,
     sandboxClass?: SandboxClass,
   ) {
+    if (runner.apiVersion === 'kvm-v1') {
+      return
+    }
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     // Runner returns immediately; polling for completion is handled by syncRunnerSnapshotStates cron
     await runnerAdapter.pullSnapshot(
@@ -560,6 +563,11 @@ export class SnapshotManager implements TrackableJobExecutions, OnApplicationShu
   }
 
   async handleSnapshotRunnerStatePullingSnapshot(snapshotRunner: SnapshotRunner, runner: Runner) {
+    if (runner.apiVersion === 'kvm-v1') {
+      snapshotRunner.state = SnapshotRunnerState.READY
+      await this.snapshotRunnerRepository.save(snapshotRunner)
+      return
+    }
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     try {
       await runnerAdapter.getSnapshotInfo(snapshotRunner.snapshotRef)

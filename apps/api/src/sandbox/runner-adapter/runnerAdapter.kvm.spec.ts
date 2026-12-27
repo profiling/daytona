@@ -171,7 +171,7 @@ function createMockKvmProviderServer(expectedApiKey: string) {
         if (extraKeys.length > 0) {
           const refusedRecord: MockTaskRecord = {
             taskId,
-            status: 'refused',
+            status: 'rejected',
             refused: 'TASK_PARAMS_INVALID',
           }
           tasks.set(taskId, refusedRecord)
@@ -181,7 +181,7 @@ function createMockKvmProviderServer(expectedApiKey: string) {
         if (taskReq.task === 'disallowed.cmd') {
           const refusedRecord: MockTaskRecord = {
             taskId,
-            status: 'refused',
+            status: 'rejected',
             refused: 'TASK_NOT_ALLOWED',
           }
           tasks.set(taskId, refusedRecord)
@@ -351,10 +351,16 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       const adapter = new RunnerAdapterKvm()
       await adapter.init(makeKvmRunner())
 
-      // 1. Health & Info
+      // 1. Health & Info (verifies synthesized metrics from maxSlots/activeSlots/freeSlots)
       await expect(adapter.healthCheck()).resolves.toBeUndefined()
       const info = await adapter.runnerInfo()
       expect(info.appVersion).toBe('1.0.0-p0')
+      expect(info.metrics).toMatchObject({
+        currentCpuUsagePercentage: 0,
+        currentMemoryUsagePercentage: 0,
+        currentDiskUsagePercentage: 0,
+        currentStartedSandboxes: 0,
+      })
 
       // 2. Create sandbox (and verify Idempotency-Key header allows safe retry)
       const sandbox = makeSandbox()
@@ -400,12 +406,12 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       expect(taskStatus.taskId).toBe(execRes.taskId)
       expect(taskStatus.status).toBe('completed')
 
-      // 5. Refused task preserves refused code
+      // 5. Refused task preserves refused code and rejected status
       const refusedRes = await adapter.execTask(sandbox.id, {
         task: 'disallowed.cmd',
         actorRef: 'user:alice',
       })
-      expect(refusedRes.status).toBe('refused')
+      expect(refusedRes.status).toBe('rejected')
       expect(refusedRes.refused).toBe('TASK_NOT_ALLOWED')
       const refusedStatus = await adapter.getTaskStatus(sandbox.id, refusedRes.taskId!)
       expect(refusedStatus.refused).toBe('TASK_NOT_ALLOWED')
@@ -426,12 +432,16 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       expect(destroyedInfo.state).toBe(SandboxState.DESTROYED)
     })
 
-    it('rejects authenticated endpoints when Runner.apiKey does not match', async () => {
+    it('rejects healthCheck and authenticated endpoints when Runner.apiKey does not match', async () => {
       const adapter = new RunnerAdapterKvm()
       await adapter.init(makeKvmRunner({ apiKey: 'wrong-key' }))
 
-      // /v1/health is unauthenticated in server.mjs
-      await expect(adapter.healthCheck()).resolves.toBeUndefined()
+      // healthCheck verifies both /v1/health and authenticated /v1/info
+      await expect(adapter.healthCheck()).rejects.toMatchObject({
+        name: 'RunnerApiError',
+        statusCode: 401,
+        code: 'UNAUTHORIZED',
+      })
 
       // Authenticated endpoints reject with 401 UNAUTHORIZED
       await expect(adapter.runnerInfo()).rejects.toMatchObject({
@@ -440,6 +450,42 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
         code: 'UNAUTHORIZED',
       })
       await expect(adapter.sandboxInfo('sbx-win-001')).rejects.toThrow(RunnerApiError)
+    })
+
+    it('stops sandbox when skipStart=true and rejects non-windows sandboxClass', async () => {
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner())
+
+      // Reject non-windows sandboxClass
+      const linuxSandbox = makeSandbox({ id: 'sbx-linux-bad', sandboxClass: SandboxClass.CONTAINER })
+      await expect(adapter.createSandbox(linuxSandbox, 'ubuntu')).rejects.toThrow(
+        'KVM runner (kvm-v1) only supports sandboxClass "windows"',
+      )
+
+      // skipStart=true stops sandbox if provider returned started
+      const winSandbox = makeSandbox({ id: 'sbx-win-skip' })
+      await adapter.createSandbox(winSandbox, 'win11-base-s3', undefined, undefined, undefined, undefined, true)
+      const info = await adapter.sandboxInfo(winSandbox.id)
+      expect(info.state).toBe(SandboxState.STOPPED)
+    })
+
+    it('scales synthesized metrics to 100% when all KVM slots are occupied', async () => {
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner())
+
+      for (let i = 1; i <= 4; i++) {
+        await adapter.createSandbox(makeSandbox({ id: `sbx-slot-${i}` }), 'win11-base-s3')
+      }
+      const fullInfo = await adapter.runnerInfo()
+      expect(fullInfo.metrics).toMatchObject({
+        currentCpuUsagePercentage: 100,
+        currentMemoryUsagePercentage: 100,
+        currentDiskUsagePercentage: 100,
+        currentAllocatedCpu: 16,
+        currentAllocatedMemoryGiB: 64,
+        currentAllocatedDiskGiB: 500,
+        currentStartedSandboxes: 4,
+      })
     })
 
     it('throws when healthCheck reports unhealthy status', async () => {
@@ -451,7 +497,16 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
     })
   })
 
-  describe('Unsupported operations', () => {
+  describe('Snapshot no-ops & unsupported operations', () => {
+    it('handles pullSnapshot, snapshotExists, and getSnapshotInfo safely without throwing', async () => {
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner())
+
+      await expect(adapter.pullSnapshot('win11-base-s3')).resolves.toBeUndefined()
+      await expect(adapter.snapshotExists('win11-base-s3')).resolves.toBe(true)
+      await expect(adapter.getSnapshotInfo('win11-base-s3')).resolves.toMatchObject({ name: 'win11-base-s3' })
+    })
+
     it('throws NotImplementedException for unsupported container/snapshot operations', async () => {
       const adapter = new RunnerAdapterKvm()
       await adapter.init(makeKvmRunner())
@@ -460,9 +515,6 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       await expect(adapter.createBackup(sandbox, 'snap-1')).rejects.toThrow(NotImplementedException)
       await expect(adapter.removeSnapshot('snap-1')).rejects.toThrow(NotImplementedException)
       await expect(adapter.buildSnapshot({} as any)).rejects.toThrow(NotImplementedException)
-      await expect(adapter.pullSnapshot('snap-1')).rejects.toThrow(NotImplementedException)
-      await expect(adapter.snapshotExists('snap-1')).rejects.toThrow(NotImplementedException)
-      await expect(adapter.getSnapshotInfo('snap-1')).rejects.toThrow(NotImplementedException)
       await expect(adapter.inspectSnapshotInRegistry('snap-1')).rejects.toThrow(NotImplementedException)
       await expect(adapter.updateNetworkSettings(sandbox.id, true)).rejects.toThrow(NotImplementedException)
       await expect(adapter.forkSandbox(sandbox.id, 'sbx-2')).rejects.toThrow(NotImplementedException)

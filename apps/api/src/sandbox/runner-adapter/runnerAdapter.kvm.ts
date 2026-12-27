@@ -71,6 +71,7 @@ export interface KvmExecTaskResult {
 export class RunnerAdapterKvm implements RunnerAdapter {
   private readonly logger = new Logger(RunnerAdapterKvm.name)
   private httpClient: AxiosInstance
+  private runner: Runner
 
   private mapProviderState(state?: string): SandboxState {
     switch (state?.toLowerCase()) {
@@ -170,6 +171,7 @@ export class RunnerAdapterKvm implements RunnerAdapter {
       axiosDebug.addLogger(axiosInstance)
     }
 
+    this.runner = runner
     this.httpClient = axiosInstance
   }
 
@@ -180,14 +182,38 @@ export class RunnerAdapterKvm implements RunnerAdapter {
     if (!isHealthy) {
       throw new Error('KVM runner is not healthy')
     }
+    // /v1/health is unauthenticated on the KVM provider; verify Bearer credentials via /v1/info
+    await this.httpClient.get('/v1/info', { signal })
   }
 
   async runnerInfo(signal?: AbortSignal): Promise<RunnerInfo> {
     const response = await this.httpClient.get('/v1/info', { signal })
     const data = response.data ?? {}
+
+    let metrics = data.metrics
+    if (!metrics && typeof data.maxSlots === 'number') {
+      const maxSlots = Math.max(0, data.maxSlots)
+      const activeSlots = Math.max(0, Number(data.activeSlots ?? 0))
+      const freeSlots =
+        typeof data.freeSlots === 'number' ? Math.max(0, data.freeSlots) : Math.max(0, maxSlots - activeSlots)
+      const ratio = maxSlots <= 0 || freeSlots <= 0 ? 1 : Math.min(1, activeSlots / maxSlots)
+      const usagePct = Math.round(ratio * 100)
+
+      metrics = {
+        currentCpuUsagePercentage: usagePct,
+        currentMemoryUsagePercentage: usagePct,
+        currentDiskUsagePercentage: usagePct,
+        currentAllocatedCpu: Math.round((this.runner?.cpu ?? 0) * ratio),
+        currentAllocatedMemoryGiB: Math.round((this.runner?.memoryGiB ?? 0) * ratio),
+        currentAllocatedDiskGiB: Math.round((this.runner?.diskGiB ?? 0) * ratio),
+        currentStartedSandboxes: activeSlots,
+        currentSnapshotCount: 0,
+      }
+    }
+
     return {
       serviceHealth: data.serviceHealth,
-      metrics: data.metrics,
+      metrics,
       appVersion: data.appVersion ?? data.version,
     }
   }
@@ -212,6 +238,10 @@ export class RunnerAdapterKvm implements RunnerAdapter {
     _otelEndpoint?: string,
     skipStart?: boolean,
   ): Promise<StartSandboxResponse | undefined> {
+    if (sandbox.sandboxClass && sandbox.sandboxClass !== SandboxClass.WINDOWS) {
+      throw new Error(`KVM runner (kvm-v1) only supports sandboxClass "windows", got "${sandbox.sandboxClass}"`)
+    }
+
     const payload = {
       id: sandbox.id,
       name: sandbox.name,
@@ -222,7 +252,7 @@ export class RunnerAdapterKvm implements RunnerAdapter {
       env: sandbox.env,
       metadata,
       organizationId: sandbox.organizationId,
-      sandboxClass: sandbox.sandboxClass ?? SandboxClass.WINDOWS,
+      sandboxClass: SandboxClass.WINDOWS,
       skipStart: Boolean(skipStart),
     }
 
@@ -231,6 +261,15 @@ export class RunnerAdapterKvm implements RunnerAdapter {
         'Idempotency-Key': sandbox.id,
       },
     })
+
+    // Align skipStart semantics: if provider creates in started/running state despite skipStart=true,
+    // explicitly stop it so provider state does not conflict with Daytona's STOPPED record.
+    const createdState = this.mapProviderState(response.data?.state ?? response.data?.sandbox?.state)
+    if (skipStart && createdState === SandboxState.STARTED) {
+      await this.stopSandbox(sandbox.id, false)
+      return undefined
+    }
+
     const daemonVersion = response.data?.daemonVersion ?? response.data?.sandbox?.daemonVersion
     if (!daemonVersion) {
       return undefined
@@ -287,9 +326,17 @@ export class RunnerAdapterKvm implements RunnerAdapter {
       payload.actorRef = request.actorRef
     }
 
-    const response = await this.httpClient.post(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/tasks`, payload, {
-      headers,
-    })
+    const requestConfig: Record<string, unknown> = { headers }
+    if (!request.idempotencyKey) {
+      // Never auto-retry non-idempotent task executions on transient network errors
+      requestConfig['axios-retry'] = { retries: 0 }
+    }
+
+    const response = await this.httpClient.post(
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/tasks`,
+      payload,
+      requestConfig,
+    )
 
     const data = response.data?.task ?? response.data ?? {}
     return {
@@ -347,15 +394,22 @@ export class RunnerAdapterKvm implements RunnerAdapter {
     _newTag?: string,
     _sandboxClass?: SandboxClass,
   ): Promise<void> {
-    throw new NotImplementedException('KVM runner (kvm-v1) does not support pullSnapshot')
+    // KVM runners use pre-sealed local VM templates rather than pulling container snapshots
+    return
   }
 
   async snapshotExists(_snapshotRef: string): Promise<boolean> {
-    throw new NotImplementedException('KVM runner (kvm-v1) does not support snapshotExists')
+    return true
   }
 
-  async getSnapshotInfo(_snapshotName: string): Promise<RunnerSnapshotInfo> {
-    throw new NotImplementedException('KVM runner (kvm-v1) does not support getSnapshotInfo')
+  async getSnapshotInfo(snapshotName: string): Promise<RunnerSnapshotInfo> {
+    return {
+      name: snapshotName,
+      sizeGB: 0,
+      entrypoint: [],
+      cmd: [],
+      hash: '',
+    }
   }
 
   async inspectSnapshotInRegistry(_snapshotName: string, _registry?: DockerRegistry): Promise<SnapshotDigestResponse> {

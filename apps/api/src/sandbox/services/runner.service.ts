@@ -128,6 +128,9 @@ export class RunnerService {
         })
         break
       case 'kvm-v1':
+        if (createRunnerDto.sandboxClass && createRunnerDto.sandboxClass !== SandboxClass.WINDOWS) {
+          throw new BadRequestException('KVM runners (kvm-v1) only support sandboxClass "windows"')
+        }
         runner = new Runner({
           region: createRunnerDto.regionId,
           name: createRunnerDto.name,
@@ -141,7 +144,7 @@ export class RunnerService {
           proxyUrl: createRunnerDto.proxyUrl,
           appVersion: createRunnerDto.appVersion,
           tags: createRunnerDto.tags,
-          sandboxClass: createRunnerDto.sandboxClass ?? SandboxClass.WINDOWS,
+          sandboxClass: SandboxClass.WINDOWS,
         })
         break
       default:

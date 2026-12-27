@@ -1,0 +1,99 @@
+name: '[Fork] Publish API Image to GHCR'
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag to publish (in addition to sha-<short>)'
+        required: false
+        default: 'latest'
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/api/**'
+      - 'apps/dashboard/**'
+      - 'libs/runner-api-client/**'
+      - 'libs/api-client/**'
+      - 'libs/analytics-api-client/**'
+      - 'libs/toolbox-api-client/**'
+      - 'libs/sdk-typescript/**'
+      - 'libs/runner-proto/**'
+      - 'libs/billing-api-client/**'
+      - 'package.json'
+      - 'yarn.lock'
+      - '.yarnrc.yml'
+      - 'nx.json'
+      - 'tsconfig.base.json'
+      - '.nxignore'
+      - '.github/workflows/fork-ghcr-publish.yaml'
+
+permissions: {}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: profiling/daytona-api
+  BUILDX_NO_DEFAULT_ATTESTATIONS: 1
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push-api:
+    if: github.repository == 'profiling/daytona'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compute image tags and version
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="${{ inputs.tag || 'latest' }}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+          {
+            echo "short_sha=${SHORT_SHA}"
+            echo "version=${TAG}"
+            echo "tags<<EOF"
+            echo "${IMAGE}:sha-${SHORT_SHA}"
+            echo "${IMAGE}:${TAG}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push daytona-api image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          target: daytona
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io 2>/dev/null || true

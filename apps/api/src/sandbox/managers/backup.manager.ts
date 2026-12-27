@@ -674,8 +674,11 @@ export class BackupManager implements TrackableJobExecutions, OnApplicationShutd
 
       // v2+ runners don't expose live backup state via the runner API - completion is
       // tracked through the CREATE_BACKUP job. Reconcile from the job instead of polling.
-      if (runner.apiVersion !== '0') {
+      if (runner.apiVersion === '2') {
         await this.reconcileV2BackupFromJob(sandbox)
+        return
+      }
+      if (runner.apiVersion !== '0') {
         return
       }
 

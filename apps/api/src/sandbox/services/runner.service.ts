@@ -127,6 +127,23 @@ export class RunnerService {
           sandboxClass: createRunnerDto.sandboxClass,
         })
         break
+      case 'kvm-v1':
+        runner = new Runner({
+          region: createRunnerDto.regionId,
+          name: createRunnerDto.name,
+          apiVersion: createRunnerDto.apiVersion,
+          apiKey: apiKey,
+          cpu: createRunnerDto.cpu,
+          memoryGiB: createRunnerDto.memoryGiB,
+          diskGiB: createRunnerDto.diskGiB,
+          domain: createRunnerDto.domain,
+          apiUrl: createRunnerDto.apiUrl,
+          proxyUrl: createRunnerDto.proxyUrl,
+          appVersion: createRunnerDto.appVersion,
+          tags: createRunnerDto.tags,
+          sandboxClass: createRunnerDto.sandboxClass ?? SandboxClass.WINDOWS,
+        })
+        break
       default:
         throw new BadRequestException('Invalid runner version')
     }
@@ -547,6 +564,10 @@ export class RunnerService {
         where: [
           {
             apiVersion: '0',
+            state: Not(RunnerState.DECOMMISSIONED),
+          },
+          {
+            apiVersion: 'kvm-v1',
             state: Not(RunnerState.DECOMMISSIONED),
           },
           {

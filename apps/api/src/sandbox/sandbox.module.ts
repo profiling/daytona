@@ -38,6 +38,7 @@ import { BackupManager } from './managers/backup.manager'
 import { VolumeSubscriber } from './subscribers/volume.subscriber'
 import { RunnerSubscriber } from './subscribers/runner.subscriber'
 import { RunnerAdapterFactory } from './runner-adapter/runnerAdapter'
+import { RunnerAdapterKvm } from './runner-adapter/runnerAdapter.kvm'
 import { SandboxStartAction } from './managers/sandbox-actions/sandbox-start.action'
 import { SandboxStopAction } from './managers/sandbox-actions/sandbox-stop.action'
 import { SandboxDestroyAction } from './managers/sandbox-actions/sandbox-destroy.action'
@@ -118,6 +119,7 @@ import { SandboxSearchAdapterProvider } from './providers/sandbox-search.provide
     VolumeSubscriber,
     RunnerSubscriber,
     RunnerAdapterFactory,
+    RunnerAdapterKvm,
     SandboxStartAction,
     SandboxStopAction,
     SandboxDestroyAction,

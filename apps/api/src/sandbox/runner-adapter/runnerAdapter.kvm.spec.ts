@@ -1,0 +1,476 @@
+/*
+ * Copyright 2025 Daytona Platforms Inc.
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import * as http from 'http'
+import { AddressInfo } from 'net'
+import { NotImplementedException } from '@nestjs/common'
+import { ModuleRef } from '@nestjs/core'
+import { RunnerAdapterFactory } from './runnerAdapter'
+import { KVM_RUNNER_API_VERSION, RunnerAdapterKvm } from './runnerAdapter.kvm'
+import { RunnerAdapterV0 } from './runnerAdapter.v0'
+import { RunnerAdapterV2 } from './runnerAdapter.v2'
+import { Runner } from '../entities/runner.entity'
+import { Sandbox } from '../entities/sandbox.entity'
+import { SandboxClass } from '../enums/sandbox-class.enum'
+import { SandboxState } from '../enums/sandbox-state.enum'
+import { RunnerApiError } from '../errors/runner-api-error'
+
+interface MockSandboxRecord {
+  id: string
+  instanceId: string
+  state: string
+}
+
+interface MockTaskRecord {
+  taskId: string
+  status: string
+  exitCode?: number
+  stdout?: string
+  stderr?: string
+  refused?: string
+}
+
+const ALLOWED_TASK_REQ_KEYS = new Set(['task', 'params', 'timeoutSeconds'])
+
+/**
+ * In-process mock server aligned with weesandbox-kvm-provider/server.mjs and host/user_tasks.py:
+ * - GET /v1/health is unauthenticated and returns { status, version, backend }.
+ * - All other /v1/* routes require Authorization: Bearer <apiKey> and return 401 { code, message } on mismatch.
+ * - Sandbox & task responses use flat JSON envelopes matching server.mjs.
+ * - POST /v1/sandboxes supports Idempotency-Key deduplication.
+ * - POST /v1/sandboxes/:id/tasks strips actorRef and strictly validates { task, params?, timeoutSeconds? }.
+ */
+function createMockKvmProviderServer(expectedApiKey: string) {
+  const sandboxes = new Map<string, MockSandboxRecord>()
+  const tasks = new Map<string, MockTaskRecord>()
+  const idempotency = new Map<string, { status: number; body: unknown }>()
+  const requests: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders; body: any }> = []
+  let healthy = true
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8')
+      let parsedBody: any = undefined
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody)
+        } catch {
+          parsedBody = rawBody
+        }
+      }
+
+      const method = req.method ?? 'GET'
+      const url = req.url ?? '/'
+      requests.push({ method, url, headers: req.headers, body: parsedBody })
+
+      const sendJson = (statusCode: number, payload: unknown) => {
+        res.statusCode = statusCode
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify(payload))
+      }
+
+      // Unauthenticated health probe (matches server.mjs)
+      if (method === 'GET' && url === '/v1/health') {
+        return sendJson(200, { status: healthy ? 'ok' : 'degraded', version: '1.0.0-p0', backend: 'stub' })
+      }
+
+      // Service-to-service Bearer auth using Runner.apiKey (matches server.mjs)
+      if (req.headers.authorization !== `Bearer ${expectedApiKey}`) {
+        return sendJson(401, { code: 'UNAUTHORIZED', message: 'missing or invalid runner credentials' })
+      }
+
+      if (method === 'GET' && url === '/v1/info') {
+        const active = [...sandboxes.values()].filter((s) => s.state !== 'destroyed').length
+        return sendJson(200, {
+          version: '1.0.0-p0',
+          backend: 'stub',
+          poolId: 'kvm-pool-default',
+          maxSlots: 4,
+          activeSlots: active,
+          freeSlots: Math.max(0, 4 - active),
+        })
+      }
+
+      if (method === 'POST' && url === '/v1/sandboxes') {
+        const idemKey = req.headers['idempotency-key']
+        const scopedKey = typeof idemKey === 'string' && idemKey ? `create:${idemKey}` : null
+        if (scopedKey && idempotency.has(scopedKey)) {
+          const prev = idempotency.get(scopedKey)!
+          return sendJson(prev.status, prev.body)
+        }
+
+        if (sandboxes.has(parsedBody.id)) {
+          return sendJson(409, { code: 'SANDBOX_EXISTS', message: 'sandbox already exists' })
+        }
+
+        const record: MockSandboxRecord = {
+          id: parsedBody.id,
+          instanceId: `inst-${parsedBody.id}`,
+          state: parsedBody.skipStart ? 'stopped' : 'started',
+        }
+        sandboxes.set(record.id, record)
+        if (scopedKey) {
+          idempotency.set(scopedKey, { status: 201, body: record })
+        }
+        return sendJson(201, record)
+      }
+
+      const sandboxMatch = url.match(/^\/v1\/sandboxes\/([^/]+)$/)
+      if (sandboxMatch) {
+        const id = decodeURIComponent(sandboxMatch[1])
+        const record = sandboxes.get(id)
+        if (!record) {
+          return sendJson(404, { code: 'SANDBOX_NOT_FOUND', message: 'sandbox not found' })
+        }
+        if (method === 'GET') {
+          return sendJson(200, record)
+        }
+        if (method === 'DELETE') {
+          record.state = 'destroyed'
+          return sendJson(200, record)
+        }
+      }
+
+      const actionMatch = url.match(/^\/v1\/sandboxes\/([^/]+)\/(start|stop)$/)
+      if (actionMatch && method === 'POST') {
+        const id = decodeURIComponent(actionMatch[1])
+        const action = actionMatch[2]
+        const record = sandboxes.get(id)
+        if (!record) {
+          return sendJson(404, { code: 'SANDBOX_NOT_FOUND', message: 'sandbox not found' })
+        }
+        if (action === 'start') {
+          record.state = 'started'
+          return sendJson(200, record)
+        }
+        if (action === 'stop') {
+          record.state = 'stopped'
+          return sendJson(200, record)
+        }
+      }
+
+      const taskCreateMatch = url.match(/^\/v1\/sandboxes\/([^/]+)\/tasks$/)
+      if (taskCreateMatch && method === 'POST') {
+        const id = decodeURIComponent(taskCreateMatch[1])
+        const record = sandboxes.get(id)
+        if (!record) {
+          return sendJson(404, { code: 'SANDBOX_NOT_FOUND', message: 'sandbox not found' })
+        }
+        if (record.state !== 'started') {
+          return sendJson(409, { code: 'SANDBOX_NOT_STARTED', message: 'sandbox must be started to run tasks' })
+        }
+
+        const { actorRef: _actorRef, ...taskReq } = parsedBody ?? {}
+        const extraKeys = Object.keys(taskReq).filter((k) => !ALLOWED_TASK_REQ_KEYS.has(k))
+        const taskId = `t${tasks.size + 1}`
+
+        if (extraKeys.length > 0) {
+          const refusedRecord: MockTaskRecord = {
+            taskId,
+            status: 'refused',
+            refused: 'TASK_PARAMS_INVALID',
+          }
+          tasks.set(taskId, refusedRecord)
+          return sendJson(200, refusedRecord)
+        }
+
+        if (taskReq.task === 'disallowed.cmd') {
+          const refusedRecord: MockTaskRecord = {
+            taskId,
+            status: 'refused',
+            refused: 'TASK_NOT_ALLOWED',
+          }
+          tasks.set(taskId, refusedRecord)
+          return sendJson(200, refusedRecord)
+        }
+
+        const taskRecord: MockTaskRecord = {
+          taskId,
+          status: 'completed',
+          exitCode: 0,
+          stdout: `executed:${taskReq.task}`,
+          stderr: '',
+        }
+        tasks.set(taskId, taskRecord)
+        return sendJson(200, taskRecord)
+      }
+
+      const taskGetMatch = url.match(/^\/v1\/sandboxes\/([^/]+)\/tasks\/([^/]+)$/)
+      if (taskGetMatch && method === 'GET') {
+        const taskId = decodeURIComponent(taskGetMatch[2])
+        const taskRecord = tasks.get(taskId)
+        if (!taskRecord) {
+          return sendJson(404, { code: 'TASK_NOT_FOUND', message: 'task not found' })
+        }
+        return sendJson(200, taskRecord)
+      }
+
+      return sendJson(404, { code: 'NOT_FOUND', message: 'route not found' })
+    })
+  })
+
+  return {
+    server,
+    sandboxes,
+    tasks,
+    idempotency,
+    requests,
+    setHealthy: (value: boolean) => {
+      healthy = value
+    },
+  }
+}
+
+describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
+  const apiKey = 'kvm-runner-secret-key'
+  let mockProvider: ReturnType<typeof createMockKvmProviderServer>
+  let baseUrl: string
+
+  beforeAll(async () => {
+    mockProvider = createMockKvmProviderServer(apiKey)
+    await new Promise<void>((resolve) => {
+      mockProvider.server.listen(0, '127.0.0.1', () => resolve())
+    })
+    const addr = mockProvider.server.address() as AddressInfo
+    baseUrl = `http://127.0.0.1:${addr.port}`
+  })
+
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => {
+      mockProvider.server.close((err) => (err ? reject(err) : resolve()))
+    })
+  })
+
+  beforeEach(() => {
+    mockProvider.sandboxes.clear()
+    mockProvider.tasks.clear()
+    mockProvider.idempotency.clear()
+    mockProvider.requests.length = 0
+    mockProvider.setHealthy(true)
+  })
+
+  function makeKvmRunner(overrides: Partial<Runner> = {}): Runner {
+    const runner = new Runner({
+      region: 'us',
+      name: 'kvm-win-01',
+      apiKey,
+      apiVersion: KVM_RUNNER_API_VERSION,
+      apiUrl: baseUrl,
+      sandboxClass: SandboxClass.WINDOWS,
+      cpu: 16,
+      memoryGiB: 64,
+      diskGiB: 500,
+    })
+    return Object.assign(runner, overrides)
+  }
+
+  function makeSandbox(overrides: Partial<Sandbox> = {}): Sandbox {
+    return Object.assign(new Sandbox(), {
+      id: 'sbx-win-001',
+      name: 'win-dev-1',
+      organizationId: 'org-1',
+      cpu: 4,
+      mem: 8,
+      disk: 50,
+      env: { FOO: 'bar' },
+      sandboxClass: SandboxClass.WINDOWS,
+      ...overrides,
+    })
+  }
+
+  describe('Runner entity & RunnerAdapterFactory routing', () => {
+    it('validates apiUrl and defaults proxyUrl for kvm-v1 runners', () => {
+      const runner = makeKvmRunner()
+      expect(runner.apiVersion).toBe('kvm-v1')
+      expect(runner.sandboxClass).toBe(SandboxClass.WINDOWS)
+      expect(runner.proxyUrl).toBe(baseUrl)
+
+      expect(
+        () =>
+          new Runner({
+            region: 'us',
+            name: 'kvm-missing-url',
+            apiKey,
+            apiVersion: KVM_RUNNER_API_VERSION,
+          }),
+      ).toThrow('API URL is required for runner version kvm-v1')
+    })
+
+    it('routes kvm-v1 to RunnerAdapterKvm while preserving v0 and v2 paths', async () => {
+      const v0Adapter = { init: jest.fn().mockResolvedValue(undefined) }
+      const v2Adapter = { init: jest.fn().mockResolvedValue(undefined) }
+      const kvmAdapter = new RunnerAdapterKvm()
+
+      const moduleRef = {
+        create: jest.fn(async (cls: unknown) => {
+          if (cls === RunnerAdapterV0) return v0Adapter
+          if (cls === RunnerAdapterV2) return v2Adapter
+          if (cls === RunnerAdapterKvm) return kvmAdapter
+          throw new Error(`Unexpected adapter class: ${String(cls)}`)
+        }),
+      } as unknown as ModuleRef
+
+      const factory = new RunnerAdapterFactory(moduleRef)
+
+      const v0Runner = new Runner({
+        region: 'us',
+        name: 'linux-v0',
+        apiKey: 'v0-key',
+        apiVersion: '0',
+        apiUrl: 'http://127.0.0.1:9000',
+      })
+      const createdV0 = await factory.create(v0Runner)
+      expect(createdV0).toBe(v0Adapter)
+      expect(v0Adapter.init).toHaveBeenCalledWith(v0Runner)
+
+      const v2Runner = new Runner({
+        region: 'us',
+        name: 'linux-v2',
+        apiKey: 'v2-key',
+        apiVersion: '2',
+      })
+      const createdV2 = await factory.create(v2Runner)
+      expect(createdV2).toBe(v2Adapter)
+      expect(v2Adapter.init).toHaveBeenCalledWith(v2Runner)
+
+      const kvmRunner = makeKvmRunner()
+      const createdKvm = await factory.create(kvmRunner)
+      expect(createdKvm).toBe(kvmAdapter)
+
+      const unknownRunner = Object.assign(makeKvmRunner(), { apiVersion: 'kvm-v99' })
+      await expect(factory.create(unknownRunner)).rejects.toThrow('Unsupported runner version: kvm-v99')
+    })
+  })
+
+  describe('Mock KVM Provider lifecycle integration', () => {
+    it('covers healthCheck, runnerInfo, create (with Idempotency-Key), status, exec, stop, start, and delete', async () => {
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner())
+
+      // 1. Health & Info
+      await expect(adapter.healthCheck()).resolves.toBeUndefined()
+      const info = await adapter.runnerInfo()
+      expect(info.appVersion).toBe('1.0.0-p0')
+
+      // 2. Create sandbox (and verify Idempotency-Key header allows safe retry)
+      const sandbox = makeSandbox()
+      await expect(
+        adapter.createSandbox(sandbox, 'win11-base-s3', undefined, undefined, { owner: 'qa' }),
+      ).resolves.toBeUndefined()
+      const createReq = mockProvider.requests.find((r) => r.method === 'POST' && r.url === '/v1/sandboxes')
+      expect(createReq?.headers['idempotency-key']).toBe(sandbox.id)
+
+      // Retrying createSandbox with the same sandbox.id succeeds idempotently instead of 409
+      await expect(adapter.createSandbox(sandbox, 'win11-base-s3')).resolves.toBeUndefined()
+
+      // 3. Status (sandboxInfo)
+      const runningInfo = await adapter.sandboxInfo(sandbox.id)
+      expect(runningInfo.state).toBe(SandboxState.STARTED)
+
+      // 4. Exec task using strict { task, params, timeoutSeconds, actorRef } contract + getTaskStatus
+      const execRes = await adapter.execTask(sandbox.id, {
+        task: 'git.log',
+        params: { repo: 'demo-repo', count: 5 },
+        timeoutSeconds: 60,
+        actorRef: 'user:alice',
+        idempotencyKey: 'idem-001',
+      })
+      expect(execRes.status).toBe('completed')
+      expect(execRes.exitCode).toBe(0)
+      expect(execRes.stdout).toBe('executed:git.log')
+      expect(execRes.refused).toBeUndefined()
+      expect(execRes.taskId).toBeDefined()
+
+      const taskReq = mockProvider.requests.find(
+        (r) => r.method === 'POST' && r.url === `/v1/sandboxes/${sandbox.id}/tasks`,
+      )
+      expect(taskReq?.headers['idempotency-key']).toBe('idem-001')
+      expect(taskReq?.body).toEqual({
+        task: 'git.log',
+        params: { repo: 'demo-repo', count: 5 },
+        timeoutSeconds: 60,
+        actorRef: 'user:alice',
+      })
+
+      const taskStatus = await adapter.getTaskStatus(sandbox.id, execRes.taskId!)
+      expect(taskStatus.taskId).toBe(execRes.taskId)
+      expect(taskStatus.status).toBe('completed')
+
+      // 5. Refused task preserves refused code
+      const refusedRes = await adapter.execTask(sandbox.id, {
+        task: 'disallowed.cmd',
+        actorRef: 'user:alice',
+      })
+      expect(refusedRes.status).toBe('refused')
+      expect(refusedRes.refused).toBe('TASK_NOT_ALLOWED')
+      const refusedStatus = await adapter.getTaskStatus(sandbox.id, refusedRes.taskId!)
+      expect(refusedStatus.refused).toBe('TASK_NOT_ALLOWED')
+
+      // 6. Stop sandbox
+      await adapter.stopSandbox(sandbox.id, true)
+      const stoppedInfo = await adapter.sandboxInfo(sandbox.id)
+      expect(stoppedInfo.state).toBe(SandboxState.STOPPED)
+
+      // 7. Start sandbox
+      await expect(adapter.startSandbox(sandbox.id, 'tok-123', { reason: 'resume' })).resolves.toBeUndefined()
+      const restartedInfo = await adapter.sandboxInfo(sandbox.id)
+      expect(restartedInfo.state).toBe(SandboxState.STARTED)
+
+      // 8. Delete sandbox (server.mjs marks state as 'destroyed' and returns publicView)
+      await adapter.destroySandbox(sandbox.id)
+      const destroyedInfo = await adapter.sandboxInfo(sandbox.id)
+      expect(destroyedInfo.state).toBe(SandboxState.DESTROYED)
+    })
+
+    it('rejects authenticated endpoints when Runner.apiKey does not match', async () => {
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner({ apiKey: 'wrong-key' }))
+
+      // /v1/health is unauthenticated in server.mjs
+      await expect(adapter.healthCheck()).resolves.toBeUndefined()
+
+      // Authenticated endpoints reject with 401 UNAUTHORIZED
+      await expect(adapter.runnerInfo()).rejects.toMatchObject({
+        name: 'RunnerApiError',
+        statusCode: 401,
+        code: 'UNAUTHORIZED',
+      })
+      await expect(adapter.sandboxInfo('sbx-win-001')).rejects.toThrow(RunnerApiError)
+    })
+
+    it('throws when healthCheck reports unhealthy status', async () => {
+      mockProvider.setHealthy(false)
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner())
+
+      await expect(adapter.healthCheck()).rejects.toThrow('KVM runner is not healthy')
+    })
+  })
+
+  describe('Unsupported operations', () => {
+    it('throws NotImplementedException for unsupported container/snapshot operations', async () => {
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(makeKvmRunner())
+      const sandbox = makeSandbox()
+
+      await expect(adapter.createBackup(sandbox, 'snap-1')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.removeSnapshot('snap-1')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.buildSnapshot({} as any)).rejects.toThrow(NotImplementedException)
+      await expect(adapter.pullSnapshot('snap-1')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.snapshotExists('snap-1')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.getSnapshotInfo('snap-1')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.inspectSnapshotInRegistry('snap-1')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.updateNetworkSettings(sandbox.id, true)).rejects.toThrow(NotImplementedException)
+      await expect(adapter.forkSandbox(sandbox.id, 'sbx-2')).rejects.toThrow(NotImplementedException)
+      await expect(adapter.createSnapshotFromSandbox(sandbox.id, 'snap-1', 'org-1')).rejects.toThrow(
+        NotImplementedException,
+      )
+      await expect(adapter.recoverSandbox(sandbox)).rejects.toThrow(NotImplementedException)
+      await expect(adapter.resizeSandbox(sandbox.id, 8, 16, 100)).rejects.toThrow(NotImplementedException)
+    })
+  })
+})

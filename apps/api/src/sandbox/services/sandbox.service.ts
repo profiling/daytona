@@ -2200,10 +2200,7 @@ export class SandboxService {
 
       const kvmRunner = await this.findKvmRunner(sandbox)
       if (kvmRunner) {
-        const recovered = await this.recoverKvmCreate(sandbox, kvmRunner, organization, region)
-        if (recovered) {
-          return recovered
-        }
+        return await this.recoverOnKvm(sandbox, kvmRunner, organization, region)
       }
 
       // API-level recoverable errors (e.g. timeouts) bypass the runner and restore
@@ -2230,21 +2227,17 @@ export class SandboxService {
   }
 
   /**
-   * Checks an expired KVM create against its original runner. It never sends a create and never moves the
-   * sandbox. Returns null if the error did not come from an expired create.
+   * Restores a KVM sandbox whose create, start or stop expired, from the state on its original runner. It never
+   * sends a create and never moves the sandbox.
    */
-  private async recoverKvmCreate(
+  private async recoverOnKvm(
     sandbox: Sandbox,
     runner: Runner,
     organization: Organization,
     region: Region,
-  ): Promise<Sandbox | null> {
+  ): Promise<Sandbox> {
     const record = await this.kvmCreateRecordService.find(sandbox.id)
     const outcome = record && this.kvmCreateRecordService.outcome(record)
-    if (outcome !== 'expired' && outcome !== 'failed') {
-      return null
-    }
-
     const whereCondition = { pending: false, state: SandboxState.ERROR, runnerId: runner.id }
     const rejectAsFailed = async (reason: string): Promise<never> => {
       await this.sandboxRepository.updateWhere(sandbox.id, {
@@ -2258,17 +2251,25 @@ export class SandboxService {
       return rejectAsFailed(record.errorMessage ?? 'KVM create failed')
     }
 
+    const createExpired = outcome === 'expired'
     let state: SandboxState
     try {
       const runnerAdapter = await this.runnerAdapterFactory.create(runner)
       state = (await runnerAdapter.sandboxInfo(sandbox.id, AbortSignal.timeout(KVM_RECONCILE_TIMEOUT_MS))).state
+      // The Provider shows the old state while a start or stop still runs. Asking for the state it shows changes
+      // nothing, and it refuses that with 409 until the earlier operation ends.
+      if (!createExpired && state === SandboxState.STARTED) {
+        await runnerAdapter.startSandbox(sandbox.id, sandbox.authToken)
+      } else if (!createExpired && state === SandboxState.STOPPED) {
+        await runnerAdapter.stopSandbox(sandbox.id)
+      }
     } catch (error) {
-      this.logger.warn(`Cannot check KVM create of sandbox ${sandbox.id} on runner ${runner.id}: ${error}`)
+      this.logger.warn(`Cannot check KVM sandbox ${sandbox.id} on runner ${runner.id}: ${error}`)
       throw new ConflictException('The original runner cannot confirm this sandbox yet. Please try again later')
     }
 
-    if (state === SandboxState.ERROR || state === SandboxState.DESTROYED) {
-      const reason = `KVM create failed: the runner reports the sandbox as ${state}`
+    if (state === SandboxState.DESTROYED || (createExpired && state === SandboxState.ERROR)) {
+      const reason = `KVM ${createExpired ? 'create' : 'recovery'} failed: the runner reports the sandbox as ${state}`
       await this.kvmCreateRecordService.fail(sandbox.id, reason, state === SandboxState.DESTROYED)
       return rejectAsFailed(reason)
     }

@@ -13,7 +13,7 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { RunnerApiError } from '../errors/runner-api-error'
 
-/** After this, an undecided create stops being reconciled automatically and becomes a checkable error. */
+/** After this, an undecided create, start or stop stops being reconciled automatically and becomes a checkable error. */
 export const KVM_CREATE_DEADLINE_MS = 15 * 60 * 1000
 
 /** A black-holed runner must not hold the state-change lock until the adapter's own HTTP timeout. */
@@ -26,7 +26,7 @@ const UNDECIDED_STATUSES = [408, 425, 429, 502, 503, 504]
 const UNDECIDED_CODES = ['INTERNAL_ERROR', 'OPERATION_IN_PROGRESS', 'HOST_WORKER_TIMEOUT', 'HOST_WORKER_UNAVAILABLE']
 
 /**
- * True only if the Provider (or the adapter, before any HTTP) explicitly refused or failed the create.
+ * True only if the Provider (or the adapter, before any HTTP) explicitly refused or failed the request.
  * Without a Provider code the answer may come from a proxy, so the outcome stays unknown.
  */
 export function isExplicitKvmCreateFailure(error: unknown): error is RunnerApiError {

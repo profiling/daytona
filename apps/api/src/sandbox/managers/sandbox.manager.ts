@@ -878,7 +878,8 @@ export class SandboxManager implements TrackableJobExecutions, OnApplicationShut
     )
   }
 
-  // syncStates only visits READY runners. A KVM create must still reach its deadline while its runner is offline.
+  // syncStates only visits READY runners. A KVM create, start or stop must still reach its deadline while its
+  // runner is offline.
   @Cron(CronExpression.EVERY_MINUTE, { name: 'sync-offline-kvm-creates' })
   @TrackJobExecution()
   @WithInstrumentation()
@@ -895,13 +896,17 @@ export class SandboxManager implements TrackableJobExecutions, OnApplicationShut
         return
       }
 
+      const runnerId = In(runners.map((runner) => runner.id))
       const sandboxes = await this.sandboxRepository.find({
-        where: {
-          runnerId: In(runners.map((runner) => runner.id)),
-          state: In([SandboxState.UNKNOWN, SandboxState.CREATING]),
-          desiredState: SandboxDesiredState.STARTED,
-          pending: true,
-        },
+        where: [
+          {
+            runnerId,
+            state: In([SandboxState.UNKNOWN, SandboxState.CREATING, SandboxState.STARTING]),
+            desiredState: SandboxDesiredState.STARTED,
+            pending: true,
+          },
+          { runnerId, state: SandboxState.STOPPING, desiredState: SandboxDesiredState.STOPPED, pending: true },
+        ],
         select: ['id'],
         order: { createdAt: 'ASC' },
         take: 250,
@@ -909,7 +914,7 @@ export class SandboxManager implements TrackableJobExecutions, OnApplicationShut
 
       for (const sandbox of sandboxes) {
         await this.syncInstanceState(sandbox.id).catch((error) =>
-          this.logger.error(`Error syncing KVM create of sandbox ${sandbox.id}:`, error),
+          this.logger.error(`Error syncing KVM sandbox ${sandbox.id}:`, error),
         )
       }
     } finally {

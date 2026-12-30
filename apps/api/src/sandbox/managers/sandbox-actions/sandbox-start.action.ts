@@ -657,6 +657,14 @@ export class SandboxStartAction extends SandboxAction {
     }
   }
 
+  /** A KVM sandbox has no backup, so it only ever starts on its original runner. */
+  private startOnKvm(sandbox: Sandbox, runner: Runner, lockCode: LockCode): Promise<SyncState> {
+    return this.syncKvmOperation(sandbox, runner, SandboxState.STARTED, lockCode, async (runnerAdapter) => {
+      const organization = await this.organizationService.findOne(sandbox.organizationId)
+      await runnerAdapter.startSandbox(sandbox.id, sandbox.authToken, { ...organization?.sandboxMetadata })
+    })
+  }
+
   private async handleRunnerSandboxStoppedOrArchivedStateOnDesiredStateStart(
     sandbox: Sandbox,
     lockCode: LockCode,
@@ -668,6 +676,10 @@ export class SandboxStartAction extends SandboxAction {
     //  this will assign a new runner to the sandbox and restore the sandbox from the latest backup
     if (sandbox.runnerId) {
       const runner = await this.runnerService.findOneOrFail(sandbox.runnerId)
+      if (runner.apiVersion === KVM_RUNNER_API_VERSION) {
+        return this.startOnKvm(sandbox, runner, lockCode)
+      }
+
       const originalRunnerId = sandbox.runnerId // Store original value
 
       const startScoreThreshold = this.configService.get('runnerScore.thresholds.start') || 0
@@ -810,6 +822,9 @@ export class SandboxStartAction extends SandboxAction {
     const runner = await this.runnerService.findOneOrFail(sandbox.runnerId)
     if (runner.apiVersion === KVM_RUNNER_API_VERSION && sandbox.state === SandboxState.CREATING) {
       return this.syncKvmCreate(sandbox, runner, lockCode)
+    }
+    if (runner.apiVersion === KVM_RUNNER_API_VERSION && sandbox.state === SandboxState.STARTING) {
+      return this.startOnKvm(sandbox, runner, lockCode)
     }
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)

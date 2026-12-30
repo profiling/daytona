@@ -13,6 +13,7 @@ import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
 import { SandboxRepository } from '../../repositories/sandbox.repository'
 import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
+import { KVM_RUNNER_API_VERSION } from '../../runner-adapter/runnerAdapter.kvm'
 import { WithSpan } from '../../../common/decorators/otel.decorator'
 
 @Injectable()
@@ -29,6 +30,15 @@ export class SandboxStopAction extends SandboxAction {
   @WithSpan()
   async run(sandbox: Sandbox, lockCode: LockCode, force?: boolean): Promise<SyncState> {
     const runner = await this.runnerService.findOneOrFail(sandbox.runnerId)
+    if (
+      runner.apiVersion === KVM_RUNNER_API_VERSION &&
+      [SandboxState.STARTED, SandboxState.STOPPING].includes(sandbox.state)
+    ) {
+      return this.syncKvmOperation(sandbox, runner, SandboxState.STOPPED, lockCode, (runnerAdapter) =>
+        runnerAdapter.stopSandbox(sandbox.id, force),
+      )
+    }
+
     if (runner.state !== RunnerState.READY) {
       return DONT_SYNC_AGAIN
     }

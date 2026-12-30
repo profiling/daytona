@@ -244,8 +244,10 @@ export class RunnerAdapterKvm implements RunnerAdapter {
   async sandboxInfo(sandboxId: string, signal?: AbortSignal): Promise<RunnerSandboxInfo> {
     const response = await this.httpClient.get(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`, { signal })
     const data = response.data?.sandbox ?? response.data ?? {}
+    // The Provider shows `error` only while the instance disk is not mounted. The sandbox itself did not fail.
+    const unmounted = data.errorReason === 'INSTANCE_ROOT_DEVICE_MISMATCH'
     return {
-      state: this.mapProviderState(data.state ?? data.status),
+      state: unmounted ? SandboxState.UNKNOWN : this.mapProviderState(data.state ?? data.status),
       daemonVersion: data.daemonVersion,
       backupState: BackupState.NONE,
       recoverable: false,

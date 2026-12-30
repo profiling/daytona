@@ -10,13 +10,13 @@ This imports the adapter, sandbox actions, managers, stop service and the checko
 
 ## Integration test
 
-Build the API first (`npx nx build api`). Docker is required:
+Build the API first (`NX_NO_CLOUD=true npx nx build api`, so that no run data leaves the machine). Docker is required:
 
 ```sh
 NO_PROXY='*' node apps/api/scripts/kvm-provider.integration.mjs
 ```
 
-This runs the built API with its real crons, migrations, PostgreSQL and Redis against the checkout's `server.mjs` with a stub host worker. It covers an API kill and restart during a create, lock expiry, lasting 503, 504 followed by success, failure or refused connections, and an offline runner. It takes about two minutes. Only the 15-minute deadline is simulated, by moving the persisted start time back. Use `KVM_POSTGRES_IMAGE` and `KVM_REDIS_IMAGE` for local images and `KVM_API_LOG` to keep the API log. The containers have the label `kvm-integration=1` and are removed at the end. No VM or Windows is involved.
+This runs the built API with its real crons, migrations, PostgreSQL and Redis against the checkout's `server.mjs` with a stub host worker. It covers an API kill and restart during a create, lock expiry, lasting 503, 504 followed by success, failure or refused connections, and an offline runner. For stop and start it covers a late success after 504, refused connections, lasting 503 and an offline runner, with expiry and recovery. It takes about two minutes. Only the 15-minute deadline is simulated, by moving the persisted start time back. Use `KVM_POSTGRES_IMAGE` and `KVM_REDIS_IMAGE` for local images and `KVM_API_LOG` to keep the API log. The containers have the label `kvm-integration=1` and are removed at the end. No VM or Windows is involved.
 
 ## Mapping
 
@@ -32,7 +32,10 @@ This runs the built API with its real crons, migrations, PostgreSQL and Redis ag
 - The create request is sent once. A connection refused before anything was sent gives that right back. After any other transport error, a `408`, `425`, `429`, `502`, `503` or `504`, or an answer without a Provider code, the outcome is unknown: the sandbox stays pending on its original runner and each state sync only sends GET. It never sends create again and never changes the runner.
 - A Provider error with any other code is an explicit failure: `ERROR`, not recoverable, not created again. A GET that reports `error` or `destroyed` is also a failure. A 404 is not.
 - The outcome must be known 15 minutes after the request was sent, or after the record was made if nothing was sent. A separate one-minute cron applies this while the runner is offline. After that, automatic work stops. The sandbox becomes `ERROR` with `recoverable: true` and keeps its runner.
-- Recover reads the original runner. `started` or `stopped` restores the sandbox after a quota check; `error` or `destroyed` makes the failure final; anything else returns 409 and changes nothing.
+- Recover reads the original runner. `started` or `stopped` restores the sandbox after a quota check; `destroyed`, or `error` for a create, makes the failure final; anything else returns 409 and changes nothing.
+- Start and stop write `STARTING` or `STOPPING` before the request leaves. Only the state on the original runner, or an explicit Provider failure of that request, settles them. A connection error, a 503 or a 504 does not. While the runner still shows the old state, each sync sends the same start or stop again: the Provider runs them idempotently and answers 409 `OPERATION_IN_PROGRESS` while an earlier one still runs.
+- A start or stop has the same 15-minute deadline and the same recoverable `ERROR`. Its start time is a Redis key, `sandbox:<id>:kvm-operation-started-at`; losing it only restarts the clock. The Provider shows the old state while a start or stop runs, so recover also asks the runner for the state it shows. That changes nothing on the host, and a 409 means that the state is not settled yet: recover then returns 409 and the sandbox stays recoverable.
+- `INSTANCE_ROOT_DEVICE_MISMATCH` means that the instance disk is not mounted, not that the sandbox failed. The outcome stays unknown for create, start, stop and recover. `SANDBOX_DESTROYED` stays a final failure.
 - Deleting an `ERROR` sandbox on a KVM runner sets `DESTROYING` and stays pending until that runner confirms it. Errors are retried on the next sync, and the seven-day cleanup skips these rows.
 - A KVM 404 on GET or DELETE is ambiguous. Keep the pending deletion and runner binding. Check routing and runner identity; the `destroyed` tombstone confirms removal. The only exceptions are a create that was never sent, and one that failed explicitly when the same runner no longer knew the sandbox right after that failure.
 - Known limit: Provider v1 deletes its record after it cleans up a failed create. If that happens after a 504, GET only returns 404. The create then expires, and its deletion stays pending until the Provider can confirm it or an operator checks the host.

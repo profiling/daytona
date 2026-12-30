@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -23,6 +24,7 @@ const { config } = require('ts-node').register({
 require('tsconfig-paths').register({ baseUrl: config.options.baseUrl, paths: config.options.paths })
 const { SandboxManager } = require('../src/sandbox/managers/sandbox.manager.ts')
 const { SandboxStartAction } = require('../src/sandbox/managers/sandbox-actions/sandbox-start.action.ts')
+const { SandboxStopAction } = require('../src/sandbox/managers/sandbox-actions/sandbox-stop.action.ts')
 const { SandboxDestroyAction } = require('../src/sandbox/managers/sandbox-actions/sandbox-destroy.action.ts')
 const { SandboxService } = require('../src/sandbox/services/sandbox.service.ts')
 const { SnapshotManager } = require('../src/sandbox/managers/snapshot.manager.ts')
@@ -119,7 +121,7 @@ function controlPlane(adapter, overrides = {}) {
     ...overrides,
   })
   const snapshot = { ref: template, sandboxClass: row.sandboxClass }
-  let lock
+  const locks = new Map()
   const writes = []
   const update = async (id, { updateData, whereCondition = {} }) => {
     assert.equal(id, row.id)
@@ -134,13 +136,10 @@ function controlPlane(adapter, overrides = {}) {
     sandboxRepository: { findOneOrFail: async () => row, find: async () => [row], update, updateWhere: update },
     kvmCreateRecordService: KvmCreateRecordService && new KvmCreateRecordService(jobs),
     redisLockProvider: {
-      lock: async (_, __, code) => {
-        lock = code
-        return true
-      },
-      getCode: async () => lock,
-      unlock: async () => {
-        lock = null
+      lock: async (key, _, code) => !locks.has(key) && !!locks.set(key, code),
+      getCode: async (key) => locks.get(key) ?? null,
+      unlock: async (key) => {
+        locks.delete(key)
       },
     },
     runnerService: {
@@ -167,6 +166,7 @@ function controlPlane(adapter, overrides = {}) {
   const manager = Object.assign(Object.create(SandboxManager.prototype), deps, {
     activeJobs: new Set(),
     sandboxStartAction: Object.assign(Object.create(SandboxStartAction.prototype), deps),
+    sandboxStopAction: Object.assign(Object.create(SandboxStopAction.prototype), deps),
     sandboxDestroyAction: Object.assign(Object.create(SandboxDestroyAction.prototype), deps),
   })
   const service = Object.assign(Object.create(SandboxService.prototype), deps, {
@@ -189,13 +189,17 @@ function controlPlane(adapter, overrides = {}) {
     service,
     manager,
     jobs,
+    locks,
     sync: () => manager.syncInstanceState(row.id),
-    // Moves the persisted start of the create past its deadline.
+    // Moves the persisted start of the create, start or stop past its deadline.
     passDeadline: () => {
       const past = new Date(Date.now() - 16 * 60_000)
       for (const job of jobs.rows.values()) {
         job.createdAt = past
         if (job.startedAt) job.startedAt = past
+      }
+      for (const key of locks.keys()) {
+        if (key.endsWith(':kvm-operation-started-at')) locks.set(key, { getCode: () => String(past.getTime()) })
       }
     },
   }
@@ -210,17 +214,18 @@ function countRequests(provider) {
   return count
 }
 
-// Replaces the host worker's create. Other operations keep the stub's behavior.
-function onWorkerCreate(provider, handler) {
+// Replaces one operation of the host worker. Other operations keep the stub's behavior.
+function onWorker(provider, name, handler) {
   const call = provider.worker.call.bind(provider.worker)
-  const count = { creates: 0 }
+  const count = { runs: 0 }
   provider.worker.call = async (op, ...args) => {
-    if (op !== 'create') return call(op, ...args)
-    count.creates++
+    if (op !== name) return call(op, ...args)
+    count.runs++
     return handler(() => call(op, ...args))
   }
   return count
 }
+const onWorkerCreate = (provider, handler) => onWorker(provider, 'create', handler)
 
 async function refusedAdapter() {
   const server = createServer()
@@ -229,6 +234,20 @@ async function refusedAdapter() {
   await new Promise((done) => server.close(done))
   const adapter = new RunnerAdapterKvm()
   await adapter.init({ apiUrl: `http://127.0.0.1:${port}/`, apiKey: 'fixture-a', cpu: 4, memoryGiB: 4, diskGiB: 20 })
+  return adapter
+}
+
+// The answers of a Provider whose instance disk is not mounted. The stub worker cannot produce them.
+async function unmountedAdapter(t) {
+  const code = 'INSTANCE_ROOT_DEVICE_MISMATCH'
+  const server = createHttpServer((req, res) => {
+    res.writeHead(req.method === 'GET' ? 200 : 503, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(req.method === 'GET' ? { state: 'error', errorReason: code } : { code, message: code }))
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => (server.closeAllConnections(), server.close()))
+  const adapter = new RunnerAdapterKvm()
+  await adapter.init({ apiUrl: `http://127.0.0.1:${server.address().port}/`, apiKey: 'fixture-a' })
   return adapter
 }
 
@@ -298,7 +317,7 @@ test('create: repeated 503 stays undecided, then expires and can be deleted', as
   assert.equal(row.pending, true)
   assert.equal(row.desiredState, 'started')
   assert.equal(requests.POST, 1)
-  assert.equal(worker.creates, 1)
+  assert.equal(worker.runs, 1)
   await assert.rejects(service.destroy(row.id, row.organizationId), /in progress/i)
 
   plane.passDeadline()
@@ -328,7 +347,7 @@ test('create: a failure after 504 is never created again and is not released by 
   await sync()
   await delay(200)
   for (let i = 0; i < 3; i++) await sync()
-  assert.equal(worker.creates, 1)
+  assert.equal(worker.runs, 1)
   assert.equal(requests.POST, 1)
   assert.equal(row.pending, true)
 
@@ -358,7 +377,7 @@ test('create: an explicit failure with verified cleanup is final and deletable',
   assert.equal(row.state, 'error')
   assert.equal(row.recoverable, false)
   assert.match(row.errorReason, /DISK_CREATE_FAILED/)
-  assert.equal(worker.creates, 1)
+  assert.equal(worker.runs, 1)
   assert.equal(requests.POST, 1)
   await service.destroy(row.id, row.organizationId)
   await sync()
@@ -529,6 +548,239 @@ test('create records are not stale jobs, and only KVM rows survive the seven-day
   }
   assert.deepEqual(Object.keys(criteria[0]), ['state', 'desiredState', 'updatedAt'])
   assert.equal(criteria[1].runnerId.type, 'or') // null, or not a KVM runner
+})
+
+for (const [op, before, during, after] of [
+  ['stop', 'started', 'stopping', 'stopped'],
+  ['start', 'stopped', 'starting', 'started'],
+]) {
+  // A sandbox that really exists on the Provider in the old state, with the opposite state requested.
+  const requested = async (t, callTimeoutMs) => {
+    const { connect, provider } = await fixture(t, callTimeoutMs)
+    const adapter = await connect()
+    await adapter.createSandbox(sandbox, template)
+    if (before === 'stopped') await adapter.stopSandbox(sandbox.id)
+    const plane = controlPlane(adapter, { state: before, desiredState: after })
+    const creates = onWorkerCreate(provider, (create) => create())
+    const through = (target) => (plane.deps.runnerAdapterFactory.create = async () => target)
+    const assertUndecided = () => {
+      assert.equal(plane.row.state, during)
+      assert.equal(plane.row.desiredState, after)
+      assert.equal(plane.row.pending, true)
+      assert.equal(plane.row.runnerId, 'runner')
+    }
+    const assertSettled = async (state) => {
+      assert.equal(plane.row.state, state)
+      assert.equal(plane.row.desiredState, state)
+      assert.equal(plane.row.pending, false)
+      assert.equal(plane.row.recoverable ?? false, false)
+      assert.equal(plane.row.errorReason ?? null, null)
+      assert.equal(plane.row.runnerId, 'runner')
+      assert.equal((await adapter.sandboxInfo(sandbox.id)).state, state)
+      assert.equal(creates.runs, 0)
+    }
+    return { ...plane, adapter, provider, through, assertUndecided, assertSettled }
+  }
+
+  test(`${op}: converges after 504 and runs once on the host`, async (t) => {
+    const { row, sync, writes, adapter, provider, assertUndecided, assertSettled } = await requested(t, 100)
+    const { promise, resolve: release } = Promise.withResolvers()
+    const worker = onWorker(provider, op, (real) => promise.then(real))
+    await sync()
+    assertUndecided()
+    await sync() // the Provider still shows the old state and refuses a second run
+    assertUndecided()
+    assert.equal((await adapter.sandboxInfo(row.id)).state, before)
+    release()
+    await delay(50)
+    await sync()
+    await assertSettled(after)
+    assert.equal(worker.runs, 1)
+    assert.equal(
+      writes.some((change) => change.state === 'error'),
+      false,
+    )
+  })
+
+  test(`${op}: a refused connection is not a failure and the request still takes effect`, async (t) => {
+    const { sync, adapter, through, assertUndecided, assertSettled } = await requested(t)
+    through(await refusedAdapter())
+    await sync()
+    await sync()
+    assertUndecided()
+    through(adapter)
+    await sync()
+    await assertSettled(after)
+  })
+
+  test(`${op}: lasting 503 expires, then recover restores the real state`, async (t) => {
+    const plane = await requested(t)
+    const { row, sync, service, provider, assertUndecided, assertSettled } = plane
+    let broken = true
+    const worker = onWorker(provider, op, async (real) => {
+      if (broken) throw workerError('HOST_WORKER_UNAVAILABLE', 503)
+      return real()
+    })
+    for (let i = 0; i < 3; i++) await sync()
+    assertUndecided()
+    plane.passDeadline()
+    await sync()
+    assertExpired(plane)
+    const { runs } = worker
+    await sync()
+    assert.equal(worker.runs, runs) // no automatic work after the deadline
+
+    await service.recover(row.id, {})
+    await assertSettled(before) // the request never took effect
+    assert.equal(service.quotaChecks, 1)
+
+    broken = false
+    Object.assign(row, { desiredState: after, pending: true })
+    await sync() // a new operation has a new deadline
+    await assertSettled(after)
+  })
+
+  test(`${op}: an offline runner reaches the deadline; recover waits for work that still runs`, async (t) => {
+    const plane = await requested(t, 100)
+    const { row, runner, manager, sync, service, adapter, provider, through, assertUndecided, assertSettled } = plane
+    const { promise, resolve: release } = Promise.withResolvers()
+    const worker = onWorker(provider, op, (real) => promise.then(real))
+    await sync()
+    assertUndecided()
+    runner.state = 'unresponsive'
+    through(await refusedAdapter())
+    await manager.syncOfflineKvmCreates()
+    assertUndecided()
+    plane.passDeadline()
+    await manager.syncOfflineKvmCreates()
+    assertExpired(plane)
+    await assert.rejects(service.recover(row.id, {}), { status: 409 })
+    assertExpired(plane)
+
+    runner.state = 'ready'
+    through(adapter)
+    assert.equal((await adapter.sandboxInfo(row.id)).state, before)
+    await assert.rejects(service.recover(row.id, {}), { status: 409 }) // `before` is about to change
+    assertExpired(plane)
+    release()
+    await delay(50)
+    assert.equal(worker.runs, 1)
+    await service.recover(row.id, {})
+    await assertSettled(after)
+    assert.equal(worker.runs, 2) // recover confirms the reported state with the same, idempotent operation
+  })
+
+  test(`${op}: an unmounted instance disk is not a failure`, async (t) => {
+    const plane = await requested(t)
+    const { row, sync, service, adapter, through, assertUndecided, assertSettled } = plane
+    const unmounted = await unmountedAdapter(t)
+    through(unmounted)
+    await sync()
+    await sync()
+    assertUndecided()
+    plane.passDeadline()
+    await sync()
+    assertExpired(plane)
+    await assert.rejects(service.recover(row.id, {}), { status: 409 })
+    assertExpired(plane)
+    through(adapter)
+    await service.recover(row.id, {})
+    await assertSettled(before)
+  })
+
+  test(`${op}: a tombstone and an explicit failure stay final`, async (t) => {
+    const { row, sync, locks, provider, adapter } = await requested(t)
+    const lost = onWorker(provider, op, async () => {
+      if (lost.runs === 1) for (const key of locks.keys()) if (key.endsWith('state-change')) locks.delete(key)
+      throw workerError('PARTIAL_LAUNCH', 409)
+    })
+    await sync()
+    assert.notEqual(row.state, 'error') // this sync no longer owned the row
+    await sync()
+    assert.equal(row.state, 'error')
+    assert.equal(row.recoverable, false)
+    assert.match(row.errorReason, /PARTIAL_LAUNCH/)
+
+    await adapter.destroySandbox(row.id)
+    Object.assign(row, { state: before, desiredState: after, pending: true, errorReason: null })
+    await sync()
+    assert.equal(row.state, 'error')
+    assert.equal(row.recoverable, false)
+    assert.match(row.errorReason, /SANDBOX_DESTROYED/)
+    assert.equal((await adapter.sandboxInfo(row.id)).state, 'destroyed')
+  })
+}
+
+test('stop: recover makes a tombstone final', async (t) => {
+  const { connect } = await fixture(t)
+  const adapter = await connect()
+  await adapter.createSandbox(sandbox, template)
+  await adapter.destroySandbox(sandbox.id)
+  const { row, service } = controlPlane(adapter, { state: 'error', desiredState: 'stopped', pending: false })
+  row.recoverable = true
+  await assert.rejects(service.recover(row.id, {}), { status: 400 })
+  assert.equal(row.state, 'error')
+  assert.equal(row.recoverable, false)
+})
+
+test('create: an unmounted instance disk after 504 is not a failure', async (t) => {
+  const { connect, provider } = await fixture(t, 100)
+  const adapter = await connect()
+  const plane = controlPlane(adapter)
+  const { row, deps, sync, service } = plane
+  const requests = countRequests(provider)
+  onWorkerCreate(provider, async (create) => {
+    await delay(145)
+    return create()
+  })
+  const unmounted = await unmountedAdapter(t)
+  await sync()
+  deps.runnerAdapterFactory.create = async () => unmounted
+  await sync()
+  assert.equal(row.state, 'unknown')
+  assert.equal(row.pending, true)
+  plane.passDeadline()
+  await sync()
+  assertExpired(plane)
+  await assert.rejects(service.recover(row.id, {}), { status: 409 })
+  assertExpired(plane)
+  await delay(200)
+  deps.runnerAdapterFactory.create = async () => adapter
+  await service.recover(row.id, {})
+  assert.equal(row.state, 'started')
+  assert.equal(requests.POST, 1)
+})
+
+test('non-KVM start and stop keep their failure semantics', async () => {
+  for (const [op, state, desiredState] of [
+    ['stopSandbox', 'started', 'stopped'],
+    ['startSandbox', 'stopped', 'started'],
+  ]) {
+    for (const [apiVersion, sandboxClass] of [
+      ['0', 'container'],
+      ['2', 'linux-vm'],
+      ['2', 'windows'],
+    ]) {
+      let sent = 0
+      const { row, runner, sync, locks } = controlPlane(
+        {
+          [op]: async () => {
+            assert.equal(row.state, state) // written only after the request
+            sent++
+            throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })
+          },
+        },
+        { sandboxClass, state, desiredState },
+      )
+      runner.apiVersion = apiVersion
+      await sync()
+      assert.equal(sent, 1)
+      assert.equal(row.state, 'error')
+      assert.equal(row.recoverable, false)
+      assert.equal(row.errorReason, 'refused')
+      assert.equal(locks.size, 0)
+    }
+  }
 })
 
 test('non-KVM create keeps its failure and delete semantics', async () => {

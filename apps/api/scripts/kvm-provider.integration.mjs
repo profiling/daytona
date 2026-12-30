@@ -132,11 +132,18 @@ async function startRunner(name, callTimeoutMs) {
   return { name, apiKey, requests, provider, apiUrl: `http://127.0.0.1:${port}/`, down, up: () => listen(relay, port) }
 }
 
-// Replaces the stub worker's create; `real` is the stub's own implementation.
-function onCreate({ provider }, handler) {
+// Replaces one operation of the stub worker; `real` is the stub's own implementation.
+function onWorker({ provider }, name, handler) {
   const call = provider.worker.call.bind(provider.worker)
-  provider.worker.call = (op, ...args) => (op === 'create' ? handler(() => call(op, ...args)) : call(op, ...args))
+  const count = { runs: 0 }
+  provider.worker.call = (op, ...args) => {
+    if (op !== name) return call(op, ...args)
+    count.runs++
+    return handler(() => call(op, ...args))
+  }
+  return count
 }
+const onCreate = (runner, handler) => onWorker(runner, 'create', handler)
 const workerError = (code, status = 500) => Object.assign(new Error(code), { code, status })
 
 let failed = false
@@ -269,13 +276,15 @@ try {
   const readRecord = async (id) => (await pg.query('select * from job where id = $1', [id])).rows[0]
   const states = async (id, state, timeoutMs = 45_000) =>
     until(`sandbox ${state}`, async () => (await readRow(id)).state === state, timeoutMs).then(() => readRow(id))
-  // The only simulated part: move the persisted start of the create 16 minutes back.
-  const passDeadline = (id) =>
-    pg.query(
+  // The only simulated part: move the persisted start of the create, start or stop 16 minutes back.
+  const passDeadline = async (id) => {
+    await pg.query(
       `update job set "createdAt" = now() - interval '16 minutes',
        "startedAt" = now() - interval '16 minutes' where id = $1`,
       [id],
     )
+    await redis.set(`sandbox:${id}:kvm-operation-started-at`, String(Date.now() - 16 * 60_000), 'XX')
+  }
 
   // Regions, runners and one READY Windows snapshot for each, so that a scenario owns its runner.
   async function prepare(name, callTimeoutMs = 30_000) {
@@ -341,6 +350,33 @@ try {
   const assertSentOnce = (id, runner) => {
     assert.equal(runner.requests.POST, 1)
     assert.deepEqual(runner.requests.keys, [id])
+  }
+  // Only for the time until the next state is due: an undecided start or stop must never show a result.
+  const staysUndecided = async (id, runner, state, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await delay(500)) {
+      const row = await readRow(id)
+      assert.equal(row.state, state, JSON.stringify(row))
+      assert.equal(row.pending, true, JSON.stringify(row))
+      assert.equal(row.runnerId, runner.id)
+    }
+  }
+  const assertSettled = async (id, runner, state) => {
+    const row = await states(id, state, 60_000)
+    assert.equal(row.desiredState, state)
+    assert.equal(row.pending, false)
+    assert.equal(row.recoverable, false)
+    assert.equal(row.errorReason, null)
+    assert.equal(row.runnerId, runner.id)
+    assertSentOnce(id, runner)
+  }
+  // `start` answers only after it stops waiting for `started`, so wait for the row instead.
+  const request = async (id, op) => {
+    call('POST', `/sandbox/${id}/${op}`).catch(() => undefined)
+    await until(`${op} accepted`, async () => (await readRow(id)).state !== { stop: 'started', start: 'stopped' }[op])
+  }
+  const recover = async (id, status) => {
+    const response = await call('POST', `/sandbox/${id}/recover`)
+    assert.equal(response.status, status, JSON.stringify(response.body))
   }
   const remove = async (id) => {
     const response = await call('DELETE', `/sandbox/${id}`)
@@ -478,8 +514,86 @@ try {
       await states(id, 'destroyed', 60_000)
       assertSentOnce(id, runner)
     },
+    async 'stop and start: 504, then a late success'(runner) {
+      const id = await runner.create()
+      await states(id, 'started')
+      for (const [op, during, after] of [
+        ['stop', 'stopping', 'stopped'],
+        ['start', 'starting', 'started'],
+      ]) {
+        const worker = onWorker(runner, op, (real) => delay(15_000).then(real))
+        await request(id, op)
+        await until(`${op} on the host`, () => worker.runs === 1)
+        await staysUndecided(id, runner, during, 13_000)
+        await assertSettled(id, runner, after)
+        assert.equal(worker.runs, 1)
+      }
+    },
+    async 'stop and start: refused connections'(runner) {
+      const id = await runner.create()
+      await states(id, 'started')
+      for (const [op, during, after] of [
+        ['stop', 'stopping', 'stopped'],
+        ['start', 'starting', 'started'],
+      ]) {
+        await runner.reaches('ready')
+        await runner.down()
+        await request(id, op)
+        await staysUndecided(id, runner, during, 12_000)
+        await runner.up()
+        await assertSettled(id, runner, after)
+      }
+    },
+    async 'stop: lasting 503, expiry, then recovery to the real state'(runner) {
+      const id = await runner.create()
+      await states(id, 'started')
+      let broken = true
+      const worker = onWorker(runner, 'stop', (real) =>
+        broken ? Promise.reject(workerError('HOST_WORKER_UNAVAILABLE', 503)) : real(),
+      )
+      await request(id, 'stop')
+      await staysUndecided(id, runner, 'stopping', 21_000) // two cron rounds
+      await passDeadline(id)
+      assertExpired(await states(id, 'error'), runner)
+      const { runs } = worker
+      await delay(11_000)
+      assert.equal(worker.runs, runs) // no automatic work after the deadline
+      await recover(id, 200)
+      await assertSettled(id, runner, 'started')
+      broken = false
+      await request(id, 'stop')
+      await assertSettled(id, runner, 'stopped')
+    },
+    async 'stop: offline runner, expiry, then recovery in place'(runner) {
+      const id = await runner.create()
+      await states(id, 'started')
+      const { promise, resolve: release } = Promise.withResolvers()
+      const worker = onWorker(runner, 'stop', (real) => promise.then(real))
+      await request(id, 'stop')
+      await until('stop on the host', () => worker.runs === 1)
+      await runner.down()
+      await runner.reaches('unresponsive')
+      await staysUndecided(id, runner, 'stopping', 1_000)
+      await passDeadline(id)
+      assertExpired(await states(id, 'error', 80_000), runner)
+      await recover(id, 409)
+      await runner.up()
+      await runner.reaches('ready')
+      await recover(id, 409) // the Provider shows `started`, but the stop still runs
+      assertExpired(await readRow(id), runner)
+      release()
+      await delay(500)
+      await recover(id, 200)
+      await assertSettled(id, runner, 'stopped')
+      await request(id, 'start')
+      await assertSettled(id, runner, 'started')
+      await remove(id)
+      await states(id, 'destroyed')
+    },
   }
   const timeouts = {
+    'stop and start: 504, then a late success': 1_000,
+    'stop: offline runner, expiry, then recovery in place': 1_000,
     '504, then a late success': 1_000,
     '504, then a late failure, expiry and delete': 1_000,
     '504, then refused connections while the VM starts': 1_000,

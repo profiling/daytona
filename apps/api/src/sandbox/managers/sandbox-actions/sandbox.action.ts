@@ -25,6 +25,15 @@ export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
 export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
 
+// A failed KVM start or stop stays recoverable, except when the instance is gone or is not provably this sandbox's.
+const FINAL_KVM_OPERATION_CODES = [
+  'SANDBOX_DESTROYED',
+  'INSTANCE_DESTROYED',
+  'OWNER_MISMATCH',
+  'INSTANCE_NOT_OWNED',
+  'PROCESS_IDENTITY_UNCERTAIN',
+]
+
 @Injectable()
 export abstract class SandboxAction {
   protected readonly logger = new Logger(SandboxAction.name)
@@ -108,7 +117,17 @@ export abstract class SandboxAction {
       }
       if (sending && isExplicitKvmCreateFailure(error)) {
         const reason = `KVM ${name} failed: ${error.message} (${error.code})`
-        await this.updateSandboxState(sandbox, SandboxState.ERROR, lockCode, undefined, reason)
+        const recoverable = !FINAL_KVM_OPERATION_CODES.includes(error.code)
+        await this.updateSandboxState(
+          sandbox,
+          SandboxState.ERROR,
+          lockCode,
+          undefined,
+          reason,
+          undefined,
+          undefined,
+          recoverable,
+        )
         return DONT_SYNC_AGAIN
       }
       this.logger.warn(`KVM ${name} of sandbox ${sandbox.id} on runner ${runner.id} is still undecided: ${error}`)

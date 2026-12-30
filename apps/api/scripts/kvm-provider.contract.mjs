@@ -688,26 +688,117 @@ for (const [op, before, during, after] of [
     await assertSettled(before)
   })
 
-  test(`${op}: a tombstone and an explicit failure stay final`, async (t) => {
-    const { row, sync, locks, provider, adapter } = await requested(t)
-    const lost = onWorker(provider, op, async () => {
-      if (lost.runs === 1) for (const key of locks.keys()) if (key.endsWith('state-change')) locks.delete(key)
+  // The Provider failed the request explicitly: ERROR at once, on the same runner.
+  const assertFailed = ({ row }, code, recoverable) => {
+    assert.equal(row.state, 'error')
+    assert.equal(row.pending, false)
+    assert.equal(row.runnerId, 'runner')
+    assert.ok(row.errorReason.includes(`(${code})`), row.errorReason)
+    assert.equal(row.recoverable, recoverable)
+  }
+
+  // The codes that leave the instance in its old state, as the Provider raises them for this operation.
+  for (const [code, status] of op === 'stop'
+    ? [['STOP_INCOMPLETE', 500]]
+    : [
+        ['QEMU_START_FAILED', 500],
+        ['FIRMWARE_STATE_MISSING', 409],
+      ]) {
+    test(`${op}: ${code} fails at once, then recover restores ${before}`, async (t) => {
+      const plane = await requested(t)
+      const { row, sync, service, provider, assertSettled } = plane
+      const worker = onWorker(provider, op, async () => {
+        throw workerError(code, status)
+      })
+      await sync()
+      assertFailed(plane, code, true)
+      await sync()
+      assert.equal(worker.runs, 1) // no automatic work after the failure
+
+      await service.recover(row.id, {})
+      await assertSettled(before)
+      assert.equal(worker.runs, 1) // recover did not repeat the failed operation
+      assert.equal(service.quotaChecks, 1)
+    })
+  }
+
+  test(`${op}: PARTIAL_LAUNCH is recoverable only after the runner reports a settled state`, async (t) => {
+    const plane = await requested(t)
+    const { row, sync, service, adapter, locks, provider, assertSettled } = plane
+    let broken = true
+    const worker = onWorker(provider, op, async (real) => {
+      if (!broken) return real()
+      if (worker.runs === 1) for (const key of locks.keys()) if (key.endsWith('state-change')) locks.delete(key)
       throw workerError('PARTIAL_LAUNCH', 409)
     })
     await sync()
     assert.notEqual(row.state, 'error') // this sync no longer owned the row
     await sync()
-    assert.equal(row.state, 'error')
-    assert.equal(row.recoverable, false)
-    assert.match(row.errorReason, /PARTIAL_LAUNCH/)
+    assertFailed(plane, 'PARTIAL_LAUNCH', true)
 
+    assert.equal((await adapter.sandboxInfo(row.id)).state, 'error')
+    await assert.rejects(service.recover(row.id, {}), { status: 409 })
+    assertFailed(plane, 'PARTIAL_LAUNCH', true)
+
+    broken = false
+    await adapter.stopSandbox(row.id) // an operator ends the incomplete process pair on the original runner
+    await service.recover(row.id, {})
+    await assertSettled('stopped')
+  })
+
+  test(`${op}: a tombstone stays final`, async (t) => {
+    const plane = await requested(t)
+    const { row, sync, service, adapter } = plane
     await adapter.destroySandbox(row.id)
-    Object.assign(row, { state: before, desiredState: after, pending: true, errorReason: null })
     await sync()
-    assert.equal(row.state, 'error')
-    assert.equal(row.recoverable, false)
-    assert.match(row.errorReason, /SANDBOX_DESTROYED/)
+    assertFailed(plane, 'SANDBOX_DESTROYED', false)
+    await assert.rejects(service.recover(row.id, {}), { status: 400 })
+    assertFailed(plane, 'SANDBOX_DESTROYED', false)
     assert.equal((await adapter.sandboxInfo(row.id)).state, 'destroyed')
+  })
+
+  for (const [code, status] of [
+    ['OWNER_MISMATCH', 409],
+    ['INSTANCE_NOT_OWNED', 404],
+    ['PROCESS_IDENTITY_UNCERTAIN', 409],
+  ]) {
+    test(`${op}: ${code} stays final`, async (t) => {
+      const plane = await requested(t)
+      const { row, sync, service, provider } = plane
+      onWorker(provider, op, async () => {
+        throw workerError(code, status)
+      })
+      await sync()
+      assertFailed(plane, code, false)
+      await assert.rejects(service.recover(row.id, {}), { status: 400 })
+      assertFailed(plane, code, false)
+    })
+  }
+
+  test(`${op}: recover never restores a sandbox whose owner does not match`, async (t) => {
+    const plane = await requested(t)
+    const { row, sync, service, adapter, provider } = plane
+    onWorker(provider, op, async () => {
+      throw workerError('HOST_WORKER_UNAVAILABLE', 503)
+    })
+    // The confirmation that recover sends is the first request to discover the mismatch.
+    const confirm = onWorker(provider, op === 'stop' ? 'start' : 'stop', async () => {
+      throw workerError('OWNER_MISMATCH', 409)
+    })
+    await sync()
+    plane.passDeadline()
+    await sync()
+    assertExpired(plane)
+    assert.equal((await adapter.sandboxInfo(row.id)).state, before)
+    await assert.rejects(service.recover(row.id, {}), { status: 409 })
+    assertExpired(plane)
+    assert.equal(confirm.runs, 1)
+
+    // From here on the Provider quarantines the sandbox.
+    assert.equal((await adapter.sandboxInfo(row.id)).state, 'error')
+    await assert.rejects(service.recover(row.id, {}), { status: 409 })
+    assertExpired(plane)
+    assert.equal(confirm.runs, 1)
   })
 }
 

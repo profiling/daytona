@@ -2227,8 +2227,8 @@ export class SandboxService {
   }
 
   /**
-   * Restores a KVM sandbox whose create, start or stop expired, from the state on its original runner. It never
-   * sends a create and never moves the sandbox.
+   * Restores a KVM sandbox whose create expired, or whose start or stop failed or expired, from the state on its
+   * original runner. It never sends a create and never moves the sandbox.
    */
   private async recoverOnKvm(
     sandbox: Sandbox,

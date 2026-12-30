@@ -383,6 +383,38 @@ try {
     assert.equal(response.status, 200, JSON.stringify(response.body))
   }
 
+  // The delete is accepted while recover waits for the runner, so recover must lose its write.
+  const deleteDuringRecover = (op, before, code) => async (runner) => {
+    const id = await runner.create()
+    await states(id, 'started')
+    if (before === 'stopped') {
+      await request(id, 'stop')
+      await assertSettled(id, runner, 'stopped')
+    }
+    onWorker(runner, op, () => Promise.reject(workerError(code)))
+    await request(id, op)
+    const failure = await states(id, 'error')
+    assert.equal(failure.recoverable, true, JSON.stringify(failure))
+    const { promise, resolve: release } = Promise.withResolvers()
+    const confirm = onWorker(runner, op === 'stop' ? 'start' : 'stop', (real) => promise.then(real))
+    const recovery = call('POST', `/sandbox/${id}/recover`)
+    await until('recover waits for the runner', () => confirm.runs === 1)
+    await remove(id)
+    const assertDeleted = async () => {
+      const row = await readRow(id)
+      assert.ok(['destroying', 'destroyed'].includes(row.state), JSON.stringify(row))
+      assert.equal(row.desiredState, 'destroyed')
+      assert.equal(row.runnerId, runner.id)
+    }
+    await assertDeleted()
+    release()
+    const response = await recovery
+    await assertDeleted()
+    assert.equal(response.status, 409, JSON.stringify(response.body))
+    await states(id, 'destroyed')
+    assertSentOnce(id, runner)
+  }
+
   const scenarios = {
     async 'normal create and delete'(runner) {
       const id = await runner.create()
@@ -590,6 +622,8 @@ try {
       await remove(id)
       await states(id, 'destroyed')
     },
+    'failed stop: a delete during recover wins': deleteDuringRecover('stop', 'started', 'STOP_INCOMPLETE'),
+    'failed start: a delete during recover wins': deleteDuringRecover('start', 'stopped', 'QEMU_START_FAILED'),
   }
   const timeouts = {
     'stop and start: 504, then a late success': 1_000,

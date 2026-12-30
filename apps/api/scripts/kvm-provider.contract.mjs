@@ -800,6 +800,50 @@ for (const [op, before, during, after] of [
     assertExpired(plane)
     assert.equal(confirm.runs, 1)
   })
+
+  test(`${op}: a delete accepted during recover is never overwritten with ${before}`, async (t) => {
+    const plane = await requested(t)
+    const { row, sync, service, adapter, provider, writes } = plane
+    const code = op === 'stop' ? 'STOP_INCOMPLETE' : 'QEMU_START_FAILED'
+    onWorker(provider, op, async () => {
+      throw workerError(code, 500)
+    })
+    // Recover has read the ERROR row and waits for the runner to confirm the state that it will restore.
+    const { promise, resolve: release } = Promise.withResolvers()
+    const { promise: waiting, resolve: reached } = Promise.withResolvers()
+    onWorker(provider, op === 'stop' ? 'start' : 'stop', (real) => {
+      reached()
+      return promise.then(real)
+    })
+    await sync()
+    assertFailed(plane, code, true)
+    const recovery = service.recover(row.id, {}).then(
+      () => 'restored',
+      (error) => error,
+    )
+    await Promise.race([waiting, recovery])
+    await service.destroy(row.id, row.organizationId)
+    const assertDeleting = () => {
+      assert.equal(row.state, 'destroying')
+      assert.equal(row.desiredState, 'destroyed')
+      assert.equal(row.pending, true)
+      assert.equal(row.runnerId, 'runner')
+    }
+    assertDeleting()
+    const { length } = writes
+
+    release()
+    const outcome = await recovery
+    assertDeleting()
+    assert.equal(writes.length, length) // recover wrote nothing after the delete
+    assert.match(String(outcome), /conditional update lost/)
+    assert.equal(service.quotaChecks, 1) // it was refused by its last write, not earlier
+    assert.equal((await adapter.sandboxInfo(row.id)).state, before)
+
+    await sync()
+    assert.equal(row.state, 'destroyed')
+    assert.equal((await adapter.sandboxInfo(row.id)).state, 'destroyed')
+  })
 }
 
 test('stop: recover makes a tombstone final', async (t) => {

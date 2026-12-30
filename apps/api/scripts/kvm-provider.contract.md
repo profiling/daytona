@@ -16,7 +16,7 @@ Build the API first (`NX_NO_CLOUD=true npx nx build api`, so that no run data le
 NO_PROXY='*' node apps/api/scripts/kvm-provider.integration.mjs
 ```
 
-This runs the built API with its real crons, migrations, PostgreSQL and Redis against the checkout's `server.mjs` with a stub host worker. It covers an API kill and restart during a create, lock expiry, lasting 503, 504 followed by success, failure or refused connections, and an offline runner. For stop and start it covers a late success after 504, refused connections, lasting 503 and an offline runner, with expiry and recovery. It takes about two minutes. Only the 15-minute deadline is simulated, by moving the persisted start time back. Use `KVM_POSTGRES_IMAGE` and `KVM_REDIS_IMAGE` for local images and `KVM_API_LOG` to keep the API log. The containers have the label `kvm-integration=1` and are removed at the end. No VM or Windows is involved.
+This runs the built API with its real crons, migrations, PostgreSQL and Redis against the checkout's `server.mjs` with a stub host worker. It covers an API kill and restart during a create, lock expiry, lasting 503, 504 followed by success, failure or refused connections, and an offline runner. For stop and start it covers a late success after 504, refused connections, lasting 503 and an offline runner, with expiry and recovery, and a delete that is accepted while recover waits for the runner. It takes about two minutes. Only the 15-minute deadline is simulated, by moving the persisted start time back. Use `KVM_POSTGRES_IMAGE` and `KVM_REDIS_IMAGE` for local images and `KVM_API_LOG` to keep the API log. The containers have the label `kvm-integration=1` and are removed at the end. No VM or Windows is involved.
 
 ## Mapping
 

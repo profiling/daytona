@@ -18,7 +18,12 @@ import { SnapshotService } from '../../services/snapshot.service'
 import { DockerRegistryService } from '../../../docker-registry/services/docker-registry.service'
 import { DockerRegistry } from '../../../docker-registry/entities/docker-registry.entity'
 import { RunnerService } from '../../services/runner.service'
-import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
+import {
+  RunnerAdapter,
+  RunnerAdapterFactory,
+  RunnerSandboxInfo,
+  StartSandboxResponse,
+} from '../../runner-adapter/runnerAdapter'
 import { SnapshotStateError } from '../../errors/snapshot-state-error'
 import { Snapshot } from '../../entities/snapshot.entity'
 import { OrganizationService } from '../../../organization/services/organization.service'
@@ -31,6 +36,15 @@ import Redis from 'ioredis'
 import { WithSpan } from '../../../common/decorators/otel.decorator'
 import { SandboxActivityService } from '../../services/sandbox-activity.service'
 import { getRunnerSandboxClass, isRegistryBasedSandboxClass } from '../../utils/sandbox-class.util'
+import { KVM_RUNNER_API_VERSION } from '../../runner-adapter/runnerAdapter.kvm'
+import { SandboxConflictError } from '../../errors/sandbox-conflict.error'
+import {
+  isExplicitKvmCreateFailure,
+  isKvmCreateOverdue,
+  KVM_CREATE_DEADLINE_MS,
+  KVM_RECONCILE_TIMEOUT_MS,
+  KvmCreateRecordService,
+} from '../../services/kvm-create-record.service'
 
 @Injectable()
 export class SandboxStartAction extends SandboxAction {
@@ -46,6 +60,7 @@ export class SandboxStartAction extends SandboxAction {
     protected readonly redisLockProvider: RedisLockProvider,
     @InjectRedis() private readonly redis: Redis,
     private readonly sandboxActivityService: SandboxActivityService,
+    private readonly kvmCreateRecordService: KvmCreateRecordService,
   ) {
     super(runnerService, runnerAdapterFactory, sandboxRepository, redisLockProvider)
   }
@@ -308,6 +323,8 @@ export class SandboxStartAction extends SandboxAction {
     } else {
       const snapshot = await this.snapshotService.getSnapshotByName(sandbox.snapshot, sandbox.organizationId)
       if (runner.apiVersion === 'kvm-v1') {
+        const adapter = await this.runnerAdapterFactory.create(runner)
+        await adapter.getSnapshotInfo(snapshot.ref)
         await this.runnerService.createSnapshotRunnerEntry(runner.id, snapshot.ref, SnapshotRunnerState.READY)
       } else {
         await this.runnerService.createSnapshotRunnerEntry(
@@ -422,10 +439,26 @@ export class SandboxStartAction extends SandboxAction {
     lockCode: LockCode,
   ): Promise<SyncState> {
     const runner = await this.runnerService.findOneOrFail(sandbox.runnerId)
+    if (runner.apiVersion === KVM_RUNNER_API_VERSION) {
+      return this.syncKvmCreate(sandbox, runner, lockCode)
+    }
+
     if (runner.state !== RunnerState.READY) {
       return DONT_SYNC_AGAIN
     }
 
+    const { runnerAdapter, createArgs } = await this.prepareCreate(sandbox, runner)
+    const result = await runnerAdapter.createSandbox(...createArgs)
+
+    await this.updateSandboxState(sandbox, SandboxState.CREATING, lockCode, undefined, undefined, result?.daemonVersion)
+    //  sync states again immediately for sandbox
+    return SYNC_AGAIN
+  }
+
+  private async prepareCreate(
+    sandbox: Sandbox,
+    runner: Runner,
+  ): Promise<{ runnerAdapter: RunnerAdapter; createArgs: Parameters<RunnerAdapter['createSandbox']> }> {
     const organization = await this.organizationService.findOne(sandbox.organizationId)
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
@@ -457,18 +490,179 @@ export class SandboxStartAction extends SandboxAction {
       sandboxName: sandbox.name,
     }
 
-    const result = await runnerAdapter.createSandbox(
-      sandbox,
-      snapshotRef,
-      internalRegistry,
-      entrypoint,
-      metadata,
-      this.configService.get('otelCollector.endpointUrl'),
-    )
+    return {
+      runnerAdapter,
+      createArgs: [
+        sandbox,
+        snapshotRef,
+        internalRegistry,
+        entrypoint,
+        metadata,
+        this.configService.get('otelCollector.endpointUrl'),
+      ],
+    }
+  }
+
+  /**
+   * Drives a KVM create from its durable record. The create request is sent once. After that the outcome comes
+   * only from reading the original runner, until the runner answers or the deadline passes.
+   */
+  private async syncKvmCreate(sandbox: Sandbox, runner: Runner, lockCode: LockCode): Promise<SyncState> {
+    // An exception becomes a non-recoverable ERROR in the manager. Allow that only while nothing was sent.
+    let nothingSent = false
+
+    try {
+      const record = await this.kvmCreateRecordService.ensure(sandbox, sandbox.state !== SandboxState.UNKNOWN)
+      let outcome = this.kvmCreateRecordService.outcome(record)
+
+      if (outcome === null && runner.state === RunnerState.READY) {
+        if (record.startedAt) {
+          // Read before looking at the clock: the VM may have started while the API was down.
+          if (await this.checkKvmCreate(sandbox, runner, lockCode)) {
+            return DONT_SYNC_AGAIN
+          }
+        } else if (!isKvmCreateOverdue(record)) {
+          nothingSent = true
+          const { runnerAdapter, createArgs } = await this.prepareCreate(sandbox, runner)
+          nothingSent = false
+          return await this.sendKvmCreate(sandbox, runnerAdapter, createArgs, lockCode)
+        }
+      }
+
+      if (outcome === null) {
+        if (!isKvmCreateOverdue(record)) {
+          return DONT_SYNC_AGAIN
+        }
+
+        const neverSent = 'KVM create was not sent: the assigned runner was not available before the deadline'
+        if (!record.startedAt) {
+          if (!(await this.kvmCreateRecordService.closeUnsent(sandbox.id, neverSent))) {
+            return DONT_SYNC_AGAIN
+          }
+          record.errorMessage = neverSent
+          outcome = 'failed'
+        } else {
+          const minutes = KVM_CREATE_DEADLINE_MS / 60_000
+          const unknown = `KVM create outcome is still unknown after ${minutes} minutes. The sandbox stays on its original runner. Recover checks that runner again; deletion completes when that runner confirms it.`
+          if (!(await this.kvmCreateRecordService.expire(sandbox.id, unknown))) {
+            return DONT_SYNC_AGAIN
+          }
+          record.errorMessage = unknown
+          outcome = 'expired'
+        }
+      }
+
+      if (outcome !== 'started') {
+        await this.updateSandboxState(
+          sandbox,
+          SandboxState.ERROR,
+          lockCode,
+          undefined,
+          record.errorMessage ?? 'KVM create failed',
+          undefined,
+          undefined,
+          outcome === 'expired',
+        )
+      }
+      return DONT_SYNC_AGAIN
+    } catch (error) {
+      if (nothingSent || error instanceof SandboxConflictError) {
+        throw error
+      }
+      this.logger.warn(`KVM create for sandbox ${sandbox.id} on runner ${runner.id} is still undecided: ${error}`)
+      return DONT_SYNC_AGAIN
+    }
+  }
+
+  private async sendKvmCreate(
+    sandbox: Sandbox,
+    runnerAdapter: RunnerAdapter,
+    createArgs: Parameters<RunnerAdapter['createSandbox']>,
+    lockCode: LockCode,
+  ): Promise<SyncState> {
+    if (!(await this.kvmCreateRecordService.claim(sandbox.id))) {
+      return DONT_SYNC_AGAIN
+    }
+
+    let result: StartSandboxResponse | undefined
+    try {
+      result = await runnerAdapter.createSandbox(...createArgs)
+    } catch (error) {
+      if (isExplicitKvmCreateFailure(error)) {
+        // The Provider sends the same error whether or not its cleanup worked. It forgets the sandbox only after
+        // a verified cleanup, and this runner and credential just answered, so a 404 is meaningful here.
+        const absent = await runnerAdapter
+          .sandboxInfo(sandbox.id, AbortSignal.timeout(KVM_RECONCILE_TIMEOUT_MS))
+          .then(() => false)
+          .catch((readError) => readError.statusCode === 404 && readError.code === 'SANDBOX_NOT_FOUND')
+        await this.kvmCreateRecordService.fail(
+          sandbox.id,
+          `KVM create failed: ${error.message} (${error.code})`,
+          absent,
+        )
+        return SYNC_AGAIN
+      }
+      if (error.code === 'ECONNREFUSED') {
+        await this.kvmCreateRecordService.release(sandbox.id)
+      }
+      this.logger.warn(
+        `KVM create outcome is unknown for sandbox ${sandbox.id} on runner ${sandbox.runnerId}: ${error}`,
+      )
+      return DONT_SYNC_AGAIN
+    }
 
     await this.updateSandboxState(sandbox, SandboxState.CREATING, lockCode, undefined, undefined, result?.daemonVersion)
-    //  sync states again immediately for sandbox
     return SYNC_AGAIN
+  }
+
+  /** Reads the original runner. Returns true if that settled the create. */
+  private async checkKvmCreate(sandbox: Sandbox, runner: Runner, lockCode: LockCode): Promise<boolean> {
+    const runnerAdapter = await this.runnerAdapterFactory.create(runner)
+
+    let info: RunnerSandboxInfo
+    try {
+      info = await runnerAdapter.sandboxInfo(sandbox.id, AbortSignal.timeout(KVM_RECONCILE_TIMEOUT_MS))
+    } catch (error) {
+      // Including 404: routing and ownership errors also return it.
+      this.logger.warn(`Cannot confirm KVM create for sandbox ${sandbox.id} on runner ${runner.id}: ${error}`)
+      return false
+    }
+
+    switch (info.state) {
+      case SandboxState.STARTED: {
+        await this.updateSandboxState(
+          sandbox,
+          SandboxState.STARTED,
+          lockCode,
+          undefined,
+          undefined,
+          info.daemonVersion,
+          [BackupState.ERROR, BackupState.COMPLETED].includes(sandbox.backupState) ? BackupState.NONE : undefined,
+        )
+        // The update is skipped if this sync no longer owns the lock.
+        if (sandbox.state === SandboxState.STARTED) {
+          await this.kvmCreateRecordService.complete(sandbox.id)
+        }
+        return true
+      }
+      case SandboxState.ERROR:
+      case SandboxState.DESTROYED: {
+        const reason = `KVM create failed: the runner reports the sandbox as ${info.state}`
+        await this.kvmCreateRecordService.fail(sandbox.id, reason, info.state === SandboxState.DESTROYED)
+        await this.updateSandboxState(sandbox, SandboxState.ERROR, lockCode, undefined, reason)
+        return true
+      }
+      default:
+        return false
+    }
+  }
+
+  /** A KVM sandbox has no backup, so it only ever starts on its original runner. */
+  private startOnKvm(sandbox: Sandbox, runner: Runner, lockCode: LockCode): Promise<SyncState> {
+    return this.syncKvmOperation(sandbox, runner, SandboxState.STARTED, lockCode, async (runnerAdapter) => {
+      const organization = await this.organizationService.findOne(sandbox.organizationId)
+      await runnerAdapter.startSandbox(sandbox.id, sandbox.authToken, { ...organization?.sandboxMetadata })
+    })
   }
 
   private async handleRunnerSandboxStoppedOrArchivedStateOnDesiredStateStart(
@@ -482,6 +676,10 @@ export class SandboxStartAction extends SandboxAction {
     //  this will assign a new runner to the sandbox and restore the sandbox from the latest backup
     if (sandbox.runnerId) {
       const runner = await this.runnerService.findOneOrFail(sandbox.runnerId)
+      if (runner.apiVersion === KVM_RUNNER_API_VERSION) {
+        return this.startOnKvm(sandbox, runner, lockCode)
+      }
+
       const originalRunnerId = sandbox.runnerId // Store original value
 
       const startScoreThreshold = this.configService.get('runnerScore.thresholds.start') || 0
@@ -622,6 +820,12 @@ export class SandboxStartAction extends SandboxAction {
     }
 
     const runner = await this.runnerService.findOneOrFail(sandbox.runnerId)
+    if (runner.apiVersion === KVM_RUNNER_API_VERSION && sandbox.state === SandboxState.CREATING) {
+      return this.syncKvmCreate(sandbox, runner, lockCode)
+    }
+    if (runner.apiVersion === KVM_RUNNER_API_VERSION && sandbox.state === SandboxState.STARTING) {
+      return this.startOnKvm(sandbox, runner, lockCode)
+    }
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     const sandboxInfo = await runnerAdapter.sandboxInfo(sandbox.id)

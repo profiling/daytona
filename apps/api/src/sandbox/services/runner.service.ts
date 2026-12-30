@@ -247,6 +247,15 @@ export class RunnerService {
     })
   }
 
+  async findAllNotReady(apiVersion: string): Promise<Runner[]> {
+    return this.runnerRepository.find({
+      where: {
+        apiVersion,
+        state: Not(RunnerState.READY),
+      },
+    })
+  }
+
   async findOne(id: string): Promise<Runner | null> {
     return this.runnerRepository.findOne({
       where: { id },

@@ -14,6 +14,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
+import { isKvmCreateRecord } from './kvm-create-record.service'
 import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { truncateErrorMessage } from '../../common/utils/truncate-error-message'
@@ -416,7 +417,7 @@ export class JobService {
       for (const [timeoutMinutes, jobTypes] of timeoutGroups) {
         const threshold = new Date(Date.now() - timeoutMinutes * 60 * 1000)
 
-        const staleJobs = await this.jobRepository.find({
+        const inProgressJobs = await this.jobRepository.find({
           where: {
             status: JobStatus.IN_PROGRESS,
             type: In(jobTypes),
@@ -424,6 +425,8 @@ export class JobService {
           },
           take: 500,
         })
+        // KVM create records have their own deadline. No runner polls or updates them.
+        const staleJobs = inProgressJobs.filter((job) => !isKvmCreateRecord(job))
 
         if (staleJobs.length === 0) {
           continue

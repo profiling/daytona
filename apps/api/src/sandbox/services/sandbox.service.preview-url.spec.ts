@@ -69,6 +69,7 @@ const createService = ({
     {} as any,
     {} as any,
     {} as any,
+    {} as any,
   )
 
   return {

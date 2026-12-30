@@ -55,6 +55,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { DataSource } from 'typeorm'
+import { KVM_RUNNER_API_VERSION } from '../runner-adapter/runnerAdapter.kvm'
 
 export const SYNC_INSTANCE_STATE_LOCK_KEY = 'sync-instance-state-'
 
@@ -875,6 +876,50 @@ export class SandboxManager implements TrackableJobExecutions, OnApplicationShut
         }
       }),
     )
+  }
+
+  // syncStates only visits READY runners. A KVM create, start or stop must still reach its deadline while its
+  // runner is offline.
+  @Cron(CronExpression.EVERY_MINUTE, { name: 'sync-offline-kvm-creates' })
+  @TrackJobExecution()
+  @WithInstrumentation()
+  @LogExecution('sync-offline-kvm-creates')
+  async syncOfflineKvmCreates(): Promise<void> {
+    const lockKey = 'sync-offline-kvm-creates'
+    if (!(await this.redisLockProvider.lock(lockKey, 60))) {
+      return
+    }
+
+    try {
+      const runners = await this.runnerService.findAllNotReady(KVM_RUNNER_API_VERSION)
+      if (runners.length === 0) {
+        return
+      }
+
+      const runnerId = In(runners.map((runner) => runner.id))
+      const sandboxes = await this.sandboxRepository.find({
+        where: [
+          {
+            runnerId,
+            state: In([SandboxState.UNKNOWN, SandboxState.CREATING, SandboxState.STARTING]),
+            desiredState: SandboxDesiredState.STARTED,
+            pending: true,
+          },
+          { runnerId, state: SandboxState.STOPPING, desiredState: SandboxDesiredState.STOPPED, pending: true },
+        ],
+        select: ['id'],
+        order: { createdAt: 'ASC' },
+        take: 250,
+      })
+
+      for (const sandbox of sandboxes) {
+        await this.syncInstanceState(sandbox.id).catch((error) =>
+          this.logger.error(`Error syncing KVM sandbox ${sandbox.id}:`, error),
+        )
+      }
+    } finally {
+      await this.redisLockProvider.unlock(lockKey)
+    }
   }
 
   // RESTORING is split out so it gets its own faster cadence and its own per-runner locks,

@@ -17,6 +17,9 @@ import { Sandbox } from '../entities/sandbox.entity'
 import { SandboxClass } from '../enums/sandbox-class.enum'
 import { SandboxState } from '../enums/sandbox-state.enum'
 import { RunnerApiError } from '../errors/runner-api-error'
+import { SnapshotManager } from '../managers/snapshot.manager'
+import { SnapshotRunner } from '../entities/snapshot-runner.entity'
+import { SnapshotRunnerState } from '../enums/snapshot-runner-state.enum'
 
 interface MockSandboxRecord {
   id: string
@@ -96,7 +99,19 @@ function createMockKvmProviderServer(expectedApiKey: string) {
         })
       }
 
+      if (method === 'GET' && url === '/v1/templates') {
+        return sendJson(200, {
+          items: [
+            { id: 'win11-kvm-sealed-v3', os: 'windows', admitted: true },
+            { id: 'not-admitted', os: 'windows', admitted: false },
+          ],
+        })
+      }
+
       if (method === 'POST' && url === '/v1/sandboxes') {
+        if (Object.keys(parsedBody).some((key) => !['id', 'template', 'cpu', 'memory', 'disk', 'gpu'].includes(key))) {
+          return sendJson(400, { code: 'UNSUPPORTED_FIELD' })
+        }
         const idemKey = req.headers['idempotency-key']
         const scopedKey = typeof idemKey === 'string' && idemKey ? `create:${idemKey}` : null
         if (scopedKey && idempotency.has(scopedKey)) {
@@ -111,7 +126,7 @@ function createMockKvmProviderServer(expectedApiKey: string) {
         const record: MockSandboxRecord = {
           id: parsedBody.id,
           instanceId: `inst-${parsedBody.id}`,
-          state: parsedBody.skipStart ? 'stopped' : 'started',
+          state: 'started',
         }
         sandboxes.set(record.id, record)
         if (scopedKey) {
@@ -275,9 +290,9 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       name: 'win-dev-1',
       organizationId: 'org-1',
       cpu: 4,
-      mem: 8,
-      disk: 50,
-      env: { FOO: 'bar' },
+      mem: 4,
+      disk: 20,
+      env: {},
       sandboxClass: SandboxClass.WINDOWS,
       ...overrides,
     })
@@ -366,13 +381,26 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       // 2. Create sandbox (and verify Idempotency-Key header allows safe retry)
       const sandbox = makeSandbox()
       await expect(
-        adapter.createSandbox(sandbox, 'win11-base-s3', undefined, undefined, { owner: 'qa' }),
+        adapter.createSandbox(sandbox, 'win11-kvm-sealed-v3', undefined, undefined, {
+          organizationId: sandbox.organizationId,
+          organizationName: 'example',
+          sandboxName: sandbox.name,
+          limitNetworkEgress: 'false',
+        }),
       ).resolves.toBeUndefined()
       const createReq = mockProvider.requests.find((r) => r.method === 'POST' && r.url === '/v1/sandboxes')
       expect(createReq?.headers['idempotency-key']).toBe(sandbox.id)
+      expect(createReq?.body).toEqual({
+        id: sandbox.id,
+        template: 'win11-kvm-sealed-v3',
+        cpu: 4,
+        memory: 4,
+        disk: 20,
+        gpu: 0,
+      })
 
       // Retrying createSandbox with the same sandbox.id succeeds idempotently instead of 409
-      await expect(adapter.createSandbox(sandbox, 'win11-base-s3')).resolves.toBeUndefined()
+      await expect(adapter.createSandbox(sandbox, 'win11-kvm-sealed-v3')).resolves.toBeUndefined()
 
       // 3. Status (sandboxInfo)
       const runningInfo = await adapter.sandboxInfo(sandbox.id)
@@ -418,12 +446,14 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       expect(refusedStatus.refused).toBe('TASK_NOT_ALLOWED')
 
       // 6. Stop sandbox
-      await adapter.stopSandbox(sandbox.id, true)
+      await adapter.stopSandbox(sandbox.id, false)
+      expect(mockProvider.requests.at(-1)?.body).toBeUndefined()
       const stoppedInfo = await adapter.sandboxInfo(sandbox.id)
       expect(stoppedInfo.state).toBe(SandboxState.STOPPED)
 
       // 7. Start sandbox
-      await expect(adapter.startSandbox(sandbox.id, 'tok-123', { reason: 'resume' })).resolves.toBeUndefined()
+      await expect(adapter.startSandbox(sandbox.id, 'unused', { limitNetworkEgress: 'false' })).resolves.toBeUndefined()
+      expect(mockProvider.requests.at(-1)?.body).toBeUndefined()
       const restartedInfo = await adapter.sandboxInfo(sandbox.id)
       expect(restartedInfo.state).toBe(SandboxState.STARTED)
 
@@ -453,7 +483,7 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       await expect(adapter.sandboxInfo('sbx-win-001')).rejects.toThrow(RunnerApiError)
     })
 
-    it('stops sandbox when skipStart=true and rejects non-windows sandboxClass', async () => {
+    it('rejects unsupported options before contacting the provider or booting the guest', async () => {
       const adapter = new RunnerAdapterKvm()
       await adapter.init(makeKvmRunner())
 
@@ -463,11 +493,32 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
         'KVM runner (kvm-v1) only supports sandboxClass "windows"',
       )
 
-      // skipStart=true stops sandbox if provider returned started
-      const winSandbox = makeSandbox({ id: 'sbx-win-skip' })
-      await adapter.createSandbox(winSandbox, 'win11-base-s3', undefined, undefined, undefined, undefined, true)
-      const info = await adapter.sandboxInfo(winSandbox.id)
-      expect(info.state).toBe(SandboxState.STOPPED)
+      const sb = makeSandbox()
+      const ref = 'win11-kvm-sealed-v3'
+      const unsupported = { statusCode: 400, code: 'UNSUPPORTED_FIELD' }
+      for (const extra of [
+        { env: { FOO: 'bar' } },
+        { networkBlockAll: true },
+        { public: true },
+        { linkedSandboxId: 'other' },
+        { osUser: 'custom' },
+      ]) {
+        await expect(adapter.createSandbox(makeSandbox(extra), ref)).rejects.toMatchObject(unsupported)
+      }
+      for (const metadata of [{ limitNetworkEgress: 'true' }, { owner: 'qa' }, { organizationId: 'wrong' }]) {
+        await expect(adapter.createSandbox(sb, ref, undefined, [], metadata)).rejects.toMatchObject(unsupported)
+      }
+      await expect(adapter.createSandbox(sb, ' ')).rejects.toMatchObject({ code: 'UNSUPPORTED_TEMPLATE' })
+      await expect(adapter.createSandbox(sb, ref, undefined, ['run'])).rejects.toMatchObject(unsupported)
+      await expect(adapter.createSandbox(sb, ref, undefined, [], undefined, undefined, true)).rejects.toMatchObject(
+        unsupported,
+      )
+      await expect(adapter.startSandbox(sb.id, 'unused', undefined, true)).rejects.toMatchObject(unsupported)
+      await expect(adapter.startSandbox(sb.id, 'unused', { volumes: '[]' })).rejects.toMatchObject(unsupported)
+      await expect(adapter.stopSandbox(sb.id, true)).rejects.toMatchObject(unsupported)
+      const taskWithUnknownField = { task: 'git.version', extraSetting: true }
+      await expect(adapter.execTask(sb.id, taskWithUnknownField)).rejects.toMatchObject(unsupported)
+      expect(mockProvider.requests).toHaveLength(0)
     })
 
     it('scales synthesized metrics to 100% when all KVM slots are occupied', async () => {
@@ -475,7 +526,7 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       await adapter.init(makeKvmRunner())
 
       for (let i = 1; i <= 4; i++) {
-        await adapter.createSandbox(makeSandbox({ id: `sbx-slot-${i}` }), 'win11-base-s3')
+        await adapter.createSandbox(makeSandbox({ id: `sbx-slot-${i}` }), 'win11-kvm-sealed-v3')
       }
       const fullInfo = await adapter.runnerInfo()
       expect(fullInfo.metrics).toMatchObject({
@@ -498,14 +549,35 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
     })
   })
 
-  describe('Snapshot no-ops & unsupported operations', () => {
-    it('handles pullSnapshot, snapshotExists, and getSnapshotInfo safely without throwing', async () => {
+  describe('Sealed templates & unsupported operations', () => {
+    it('only reports an exact, admitted Windows template as available', async () => {
       const adapter = new RunnerAdapterKvm()
       await adapter.init(makeKvmRunner())
 
-      await expect(adapter.pullSnapshot('win11-base-s3')).resolves.toBeUndefined()
-      await expect(adapter.snapshotExists('win11-base-s3')).resolves.toBe(true)
-      await expect(adapter.getSnapshotInfo('win11-base-s3')).resolves.toMatchObject({ name: 'win11-base-s3' })
+      await expect(adapter.pullSnapshot('win11-kvm-sealed-v3')).resolves.toBeUndefined()
+      await expect(adapter.snapshotExists('win11-kvm-sealed-v3')).resolves.toBe(true)
+      await expect(adapter.snapshotExists('not-admitted')).resolves.toBe(false)
+      await expect(adapter.pullSnapshot('other')).rejects.toMatchObject({ name: 'SnapshotStateError' })
+      await expect(adapter.getSnapshotInfo('not-admitted')).rejects.toMatchObject({ name: 'SnapshotStateError' })
+      await expect(adapter.getSnapshotInfo('win11-kvm-sealed-v3')).resolves.toMatchObject({
+        name: 'win11-kvm-sealed-v3',
+      })
+    })
+
+    it.each([
+      ['win11-kvm-sealed-v3', SnapshotRunnerState.READY],
+      ['not-admitted', SnapshotRunnerState.ERROR],
+    ] as const)('checks %s before saving the snapshot runner state', async (snapshotRef, state) => {
+      const runner = makeKvmRunner()
+      const adapter = new RunnerAdapterKvm()
+      await adapter.init(runner)
+      const save = jest.fn()
+      const manager = Object.assign(Object.create(SnapshotManager.prototype), {
+        runnerAdapterFactory: { create: async () => adapter },
+        snapshotRunnerRepository: { save },
+      }) as SnapshotManager
+      await manager.handleSnapshotRunnerStatePullingSnapshot({ snapshotRef } as SnapshotRunner, runner)
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({ snapshotRef, state }))
     })
 
     it('throws NotImplementedException for unsupported container/snapshot operations', async () => {

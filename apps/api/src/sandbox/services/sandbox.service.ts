@@ -2133,6 +2133,15 @@ export class SandboxService {
       throw new StateChangeInProgressError()
     }
 
+    if (
+      force &&
+      sandbox.sandboxClass === SandboxClass.WINDOWS &&
+      sandbox.runnerId &&
+      (await this.runnerService.getRunnerApiVersion(sandbox.runnerId)) === 'kvm-v1'
+    ) {
+      throw new BadRequestError('UNSUPPORTED_FIELD: KVM runner does not support force stop')
+    }
+
     let updateData: Partial<Sandbox> = {}
     if (isEphemeral(sandbox)) {
       updateData = Sandbox.getSoftDeleteUpdate(sandbox)

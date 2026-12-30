@@ -440,7 +440,10 @@ export class SnapshotManager implements TrackableJobExecutions, OnApplicationShu
                 undefined,
                 snapshot.sandboxClass,
               )
-            } else if (snapshotRunner.state === SnapshotRunnerState.PULLING_SNAPSHOT) {
+            } else if (
+              snapshotRunner.state === SnapshotRunnerState.PULLING_SNAPSHOT ||
+              (runner.apiVersion === 'kvm-v1' && snapshotRunner.state === SnapshotRunnerState.ERROR)
+            ) {
               await this.handleSnapshotRunnerStatePullingSnapshot(snapshotRunner, runner)
             }
           } catch (err) {
@@ -568,6 +571,7 @@ export class SnapshotManager implements TrackableJobExecutions, OnApplicationShu
     try {
       await runnerAdapter.getSnapshotInfo(snapshotRunner.snapshotRef)
       snapshotRunner.state = SnapshotRunnerState.READY
+      if (runner.apiVersion === 'kvm-v1') snapshotRunner.errorReason = null
       await this.snapshotRunnerRepository.save(snapshotRunner)
       return
     } catch (err) {

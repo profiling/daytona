@@ -18,7 +18,8 @@ import { SnapshotService } from '../../services/snapshot.service'
 import { DockerRegistryService } from '../../../docker-registry/services/docker-registry.service'
 import { DockerRegistry } from '../../../docker-registry/entities/docker-registry.entity'
 import { RunnerService } from '../../services/runner.service'
-import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
+import { RunnerAdapterFactory, StartSandboxResponse } from '../../runner-adapter/runnerAdapter'
+import { RunnerApiError } from '../../errors/runner-api-error'
 import { SnapshotStateError } from '../../errors/snapshot-state-error'
 import { Snapshot } from '../../entities/snapshot.entity'
 import { OrganizationService } from '../../../organization/services/organization.service'
@@ -459,14 +460,30 @@ export class SandboxStartAction extends SandboxAction {
       sandboxName: sandbox.name,
     }
 
-    const result = await runnerAdapter.createSandbox(
-      sandbox,
-      snapshotRef,
-      internalRegistry,
-      entrypoint,
-      metadata,
-      this.configService.get('otelCollector.endpointUrl'),
-    )
+    let result: StartSandboxResponse | undefined
+    try {
+      result = await runnerAdapter.createSandbox(
+        sandbox,
+        snapshotRef,
+        internalRegistry,
+        entrypoint,
+        metadata,
+        this.configService.get('otelCollector.endpointUrl'),
+      )
+    } catch (error) {
+      if (
+        runner.apiVersion === 'kvm-v1' &&
+        error instanceof RunnerApiError &&
+        ((error.statusCode === 504 && error.code === 'HOST_WORKER_TIMEOUT') ||
+          (error.statusCode === 503 && error.code === 'HOST_WORKER_UNAVAILABLE'))
+      ) {
+        // A timed-out create may still complete. Leave UNKNOWN pending on this runner;
+        // the next sync replays the same sandbox ID and Idempotency-Key, not a new placement.
+        this.logger.warn(`KVM create outcome pending for sandbox ${sandbox.id} on runner ${runner.id}`)
+        return DONT_SYNC_AGAIN
+      }
+      throw error
+    }
 
     await this.updateSandboxState(sandbox, SandboxState.CREATING, lockCode, undefined, undefined, result?.daemonVersion)
     //  sync states again immediately for sandbox

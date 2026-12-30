@@ -326,6 +326,8 @@ export class RunnerAdapterKvm implements RunnerAdapter {
   }
 
   async execTask(sandboxId: string, request: KvmExecTaskRequest): Promise<KvmExecTaskResult> {
+    const allowed = ['task', 'params', 'timeoutSeconds', 'actorRef', 'idempotencyKey']
+    if (Object.keys(request).some((key) => !allowed.includes(key))) unsupported('unknown task fields')
     const headers: Record<string, string> = {}
     if (request.idempotencyKey) {
       headers['Idempotency-Key'] = request.idempotencyKey

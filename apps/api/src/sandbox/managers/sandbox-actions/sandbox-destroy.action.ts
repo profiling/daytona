@@ -58,8 +58,12 @@ export class SandboxDestroyAction extends SandboxAction {
 
       return SYNC_AGAIN
     } catch (error) {
-      //  if the sandbox is not found on runner, it is already destroyed
       if (error.response?.status === 404 || error.statusCode === 404) {
+        if (runner.apiVersion === 'kvm-v1') {
+          // Routing and runner ownership failures also return 404. Only trust the tombstone.
+          this.logger.warn(`Unconfirmed KVM deletion for sandbox ${sandbox.id} on runner ${runner.id}`)
+          return DONT_SYNC_AGAIN
+        }
         await this.updateSandboxState(sandbox, SandboxState.DESTROYED, lockCode)
         return DONT_SYNC_AGAIN
       }

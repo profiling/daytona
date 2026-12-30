@@ -516,6 +516,8 @@ describe('RunnerAdapterKvm & RunnerAdapterFactory', () => {
       await expect(adapter.startSandbox(sb.id, 'unused', undefined, true)).rejects.toMatchObject(unsupported)
       await expect(adapter.startSandbox(sb.id, 'unused', { volumes: '[]' })).rejects.toMatchObject(unsupported)
       await expect(adapter.stopSandbox(sb.id, true)).rejects.toMatchObject(unsupported)
+      const taskWithUnknownField = { task: 'git.version', extraSetting: true }
+      await expect(adapter.execTask(sb.id, taskWithUnknownField)).rejects.toMatchObject(unsupported)
       expect(mockProvider.requests).toHaveLength(0)
     })
 

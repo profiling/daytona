@@ -8,6 +8,16 @@ NO_PROXY=127.0.0.1 node --test apps/api/scripts/kvm-provider.contract.mjs
 
 This imports the adapter, sandbox actions, managers, stop service and the checkout's `server.mjs`. It starts a loopback HTTP server on an ephemeral port with a temporary store, fixture runner identities and a stub host worker. Manager tests use in-memory repositories, locks and lookup services. They do not exercise the Nest HTTP API, real scheduling, a VM or Windows.
 
+## Integration test
+
+Build the API first (`npx nx build api`). Docker is required:
+
+```sh
+NO_PROXY='*' node apps/api/scripts/kvm-provider.integration.mjs
+```
+
+This runs the built API with its real crons, migrations, PostgreSQL and Redis against the checkout's `server.mjs` with a stub host worker. It covers an API kill and restart during a create, lock expiry, lasting 503, 504 followed by success, failure or refused connections, and an offline runner. It takes about two minutes. Only the 15-minute deadline is simulated, by moving the persisted start time back. Use `KVM_POSTGRES_IMAGE` and `KVM_REDIS_IMAGE` for local images and `KVM_API_LOG` to keep the API log. The containers have the label `kvm-integration=1` and are removed at the end. No VM or Windows is involved.
+
 ## Mapping
 
 - Register a `kvm-v1` Windows runner. An active Windows snapshot must be available in its region. `Snapshot.ref` is the exact `id` of an admitted Windows item in `GET /v1/templates`, not the display name or an OCI tag. No registry pull, snapshot creation or implicit template selection occurs. OCI size, hash and command fields in `RunnerSnapshotInfo` are empty placeholders.

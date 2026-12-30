@@ -241,8 +241,8 @@ export class RunnerAdapterKvm implements RunnerAdapter {
     }
   }
 
-  async sandboxInfo(sandboxId: string): Promise<RunnerSandboxInfo> {
-    const response = await this.httpClient.get(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`)
+  async sandboxInfo(sandboxId: string, signal?: AbortSignal): Promise<RunnerSandboxInfo> {
+    const response = await this.httpClient.get(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`, { signal })
     const data = response.data?.sandbox ?? response.data ?? {}
     return {
       state: this.mapProviderState(data.state ?? data.status),
@@ -288,6 +288,8 @@ export class RunnerAdapterKvm implements RunnerAdapter {
       headers: {
         'Idempotency-Key': sandbox.id,
       },
+      // The create is sent once. After a transport error the caller reads the state instead of sending it again.
+      'axios-retry': { retries: 0 },
     })
 
     const daemonVersion = response.data?.daemonVersion ?? response.data?.sandbox?.daemonVersion

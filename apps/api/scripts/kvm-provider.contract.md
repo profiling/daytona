@@ -18,7 +18,13 @@ This imports the adapter, sandbox actions, managers, stop service and the checko
 
 ## Recovery and rejection
 
-- On `504 HOST_WORKER_TIMEOUT` or `503 HOST_WORKER_UNAVAILABLE` during KVM create, the pending sandbox stays on the original runner. The next state sync replays create with the original sandbox ID and key. It does not reassign the sandbox. Once the request succeeds, the manager reads the current state. If the worker died, the Provider needs restart reconciliation.
-- A KVM 404 on GET or DELETE is ambiguous. Keep the pending deletion and runner binding. Check routing and runner identity; only the explicit `destroyed` tombstone confirms removal.
+- Each KVM create has one durable record: a `job` row whose ID is the sandbox ID. It stores the original runner, the idempotency key and the time the request was sent. No runner polls it and the stale-job cron skips it.
+- The create request is sent once. A connection refused before anything was sent gives that right back. After any other transport error, a `408`, `425`, `429`, `502`, `503` or `504`, or an answer without a Provider code, the outcome is unknown: the sandbox stays pending on its original runner and each state sync only sends GET. It never sends create again and never changes the runner.
+- A Provider error with any other code is an explicit failure: `ERROR`, not recoverable, not created again. A GET that reports `error` or `destroyed` is also a failure. A 404 is not.
+- The outcome must be known 15 minutes after the request was sent, or after the record was made if nothing was sent. A separate one-minute cron applies this while the runner is offline. After that, automatic work stops. The sandbox becomes `ERROR` with `recoverable: true` and keeps its runner.
+- Recover reads the original runner. `started` or `stopped` restores the sandbox after a quota check; `error` or `destroyed` makes the failure final; anything else returns 409 and changes nothing.
+- Deleting an `ERROR` sandbox on a KVM runner sets `DESTROYING` and stays pending until that runner confirms it. Errors are retried on the next sync, and the seven-day cleanup skips these rows.
+- A KVM 404 on GET or DELETE is ambiguous. Keep the pending deletion and runner binding. Check routing and runner identity; the `destroyed` tombstone confirms removal. The only exceptions are a create that was never sent, and one that failed explicitly when the same runner no longer knew the sandbox right after that failure.
+- Known limit: Provider v1 deletes its record after it cleans up a failed create. If that happens after a 504, GET only returns 404. The create then expires, and its deletion stays pending until the Provider can confirm it or an operator checks the host.
 - Force stop is rejected before the service writes intent. Task requests only accept `task`, `params`, `timeoutSeconds`, `actorRef`, and `idempotencyKey`; unknown fields fail before HTTP.
 - Propagation rechecks KVM template entries in `ERROR`. Only a successful admission check returns the entry to `READY` and clears the previous error.

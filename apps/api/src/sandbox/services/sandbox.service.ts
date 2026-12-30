@@ -14,7 +14,7 @@ import {
   HttpStatus,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Not, Repository, LessThan, In, JsonContains, FindOptionsWhere, ILike } from 'typeorm'
+import { Not, Repository, LessThan, In, IsNull, JsonContains, FindOptionsWhere, ILike, Or } from 'typeorm'
 import { Sandbox } from '../entities/sandbox.entity'
 import { SandboxFork } from '../entities/sandbox-fork.entity'
 import { CreateSandboxDto } from '../dto/create-sandbox.dto'
@@ -118,6 +118,8 @@ import { ListSandboxesQueryDto } from '../dto/list-sandboxes-query.dto'
 import { SANDBOX_SEARCH_ADAPTER } from '../constants/sandbox-tokens'
 import { SandboxSearchAdapter } from '../interfaces/sandbox-search.interface'
 import { buildPreviewUrl } from '../utils/preview-url.util'
+import { KVM_RUNNER_API_VERSION } from '../runner-adapter/runnerAdapter.kvm'
+import { KVM_RECONCILE_TIMEOUT_MS, KvmCreateRecordService } from './kvm-create-record.service'
 
 const DEFAULT_CPU = 1
 const DEFAULT_MEMORY = 1
@@ -156,6 +158,7 @@ export class SandboxService {
     private readonly sandboxForkRepository: Repository<SandboxFork>,
     @Inject(SANDBOX_SEARCH_ADAPTER)
     private readonly sandboxSearchAdapter: SandboxSearchAdapter,
+    private readonly kvmCreateRecordService: KvmCreateRecordService,
   ) {}
 
   protected getLockKey(id: string): string {
@@ -2012,6 +2015,10 @@ export class SandboxService {
     }
 
     const updateData = Sandbox.getSoftDeleteUpdate(sandbox)
+    if (sandbox.state === SandboxState.ERROR && (await this.findKvmRunner(sandbox))) {
+      // ERROR + DESTROYED is hidden and never synced. The original runner must confirm this deletion.
+      updateData.state = SandboxState.DESTROYING
+    }
 
     const updatedSandbox = await this.sandboxRepository.updateWhere(sandbox.id, {
       updateData,
@@ -2191,6 +2198,14 @@ export class SandboxService {
 
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
+      const kvmRunner = await this.findKvmRunner(sandbox)
+      if (kvmRunner) {
+        const recovered = await this.recoverKvmCreate(sandbox, kvmRunner, organization, region)
+        if (recovered) {
+          return recovered
+        }
+      }
+
       // API-level recoverable errors (e.g. timeouts) bypass the runner and restore
       // from backup on a new runner, provided a completed backup exists.
       if (
@@ -2207,6 +2222,100 @@ export class SandboxService {
     } finally {
       await this.redisLockProvider.unlock(lockKey)
     }
+  }
+
+  private async findKvmRunner(sandbox: Sandbox): Promise<Runner | null> {
+    const runner = sandbox.runnerId ? await this.runnerService.findOne(sandbox.runnerId) : null
+    return runner?.apiVersion === KVM_RUNNER_API_VERSION ? runner : null
+  }
+
+  /**
+   * Checks an expired KVM create against its original runner. It never sends a create and never moves the
+   * sandbox. Returns null if the error did not come from an expired create.
+   */
+  private async recoverKvmCreate(
+    sandbox: Sandbox,
+    runner: Runner,
+    organization: Organization,
+    region: Region,
+  ): Promise<Sandbox | null> {
+    const record = await this.kvmCreateRecordService.find(sandbox.id)
+    const outcome = record && this.kvmCreateRecordService.outcome(record)
+    if (outcome !== 'expired' && outcome !== 'failed') {
+      return null
+    }
+
+    const whereCondition = { pending: false, state: SandboxState.ERROR, runnerId: runner.id }
+    const rejectAsFailed = async (reason: string): Promise<never> => {
+      await this.sandboxRepository.updateWhere(sandbox.id, {
+        updateData: { errorReason: reason, recoverable: false },
+        whereCondition,
+      })
+      throw new BadRequestError(reason)
+    }
+
+    if (outcome === 'failed') {
+      return rejectAsFailed(record.errorMessage ?? 'KVM create failed')
+    }
+
+    let state: SandboxState
+    try {
+      const runnerAdapter = await this.runnerAdapterFactory.create(runner)
+      state = (await runnerAdapter.sandboxInfo(sandbox.id, AbortSignal.timeout(KVM_RECONCILE_TIMEOUT_MS))).state
+    } catch (error) {
+      this.logger.warn(`Cannot check KVM create of sandbox ${sandbox.id} on runner ${runner.id}: ${error}`)
+      throw new ConflictException('The original runner cannot confirm this sandbox yet. Please try again later')
+    }
+
+    if (state === SandboxState.ERROR || state === SandboxState.DESTROYED) {
+      const reason = `KVM create failed: the runner reports the sandbox as ${state}`
+      await this.kvmCreateRecordService.fail(sandbox.id, reason, state === SandboxState.DESTROYED)
+      return rejectAsFailed(reason)
+    }
+    if (state !== SandboxState.STARTED && state !== SandboxState.STOPPED) {
+      throw new ConflictException(`The original runner reports this sandbox as ${state}. Please try again later`)
+    }
+
+    // An errored sandbox counts for nothing, so the existing VM must fit the quota again.
+    const { pendingCpuIncremented, pendingMemoryIncremented, pendingDiskIncremented, pendingGpuIncremented } =
+      await this.validateOrganizationQuotas(
+        organization,
+        region,
+        sandbox.sandboxClass,
+        sandbox.cpu,
+        sandbox.mem,
+        sandbox.disk,
+        sandbox.gpu,
+        isEphemeral(sandbox),
+        sandbox.id,
+      )
+
+    let updatedSandbox: Sandbox
+    try {
+      updatedSandbox = await this.sandboxRepository.updateWhere(sandbox.id, {
+        updateData: {
+          state,
+          desiredState: state === SandboxState.STARTED ? SandboxDesiredState.STARTED : SandboxDesiredState.STOPPED,
+          errorReason: null,
+          recoverable: false,
+        },
+        whereCondition,
+      })
+    } catch (error) {
+      await this.rollbackPendingUsage(
+        organization.id,
+        sandbox.region,
+        sandbox.sandboxClass,
+        pendingCpuIncremented ? sandbox.cpu : undefined,
+        pendingMemoryIncremented ? sandbox.mem : undefined,
+        pendingDiskIncremented ? sandbox.disk : undefined,
+        pendingGpuIncremented ? sandbox.gpu : undefined,
+      )
+      throw error
+    }
+
+    await this.kvmCreateRecordService.complete(sandbox.id)
+    return updatedSandbox
   }
 
   private async recoverFromBackup(sandbox: Sandbox, organization: Organization, region: Region): Promise<Sandbox> {
@@ -2871,10 +2980,19 @@ export class SandboxService {
       const sevenDaysAgo = new Date()
       sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
 
+      // Age does not prove that a VM is gone: keep rows that are still bound to a KVM runner.
+      const kvmRunners = await this.runnerRepository.find({
+        where: { apiVersion: KVM_RUNNER_API_VERSION },
+        select: ['id'],
+      })
+
       const result = await this.sandboxRepository.delete({
         state: SandboxState.ERROR,
         desiredState: SandboxDesiredState.DESTROYED,
         updatedAt: LessThan(sevenDaysAgo),
+        ...(kvmRunners.length > 0 && {
+          runnerId: Or(IsNull(), Not(In(kvmRunners.map((runner) => runner.id)))),
+        }),
       })
 
       if (result.affected > 0) {

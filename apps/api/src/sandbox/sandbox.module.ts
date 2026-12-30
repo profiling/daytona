@@ -52,6 +52,7 @@ import { SnapshotRegion } from './entities/snapshot-region.entity'
 import { SandboxFork } from './entities/sandbox-fork.entity'
 import { JobController } from './controllers/job.controller'
 import { JobService } from './services/job.service'
+import { KvmCreateRecordService } from './services/kvm-create-record.service'
 import { JobStateHandlerService } from './services/job-state-handler.service'
 import { Job } from './entities/job.entity'
 import { SandboxLookupCacheInvalidationService } from './services/sandbox-lookup-cache-invalidation.service'
@@ -126,6 +127,7 @@ import { SandboxSearchAdapterProvider } from './providers/sandbox-search.provide
     SandboxArchiveAction,
     JobService,
     JobStateHandlerService,
+    KvmCreateRecordService,
     SandboxActivityService,
     ProxyAuthContextGuard,
     SshGatewayAuthContextGuard,

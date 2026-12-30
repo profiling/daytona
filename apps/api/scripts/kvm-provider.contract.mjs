@@ -6,11 +6,13 @@
 // Run explicitly with a trusted local checkout. No external URL or host configuration is used.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const require = createRequire(import.meta.url)
@@ -26,6 +28,10 @@ const { SandboxService } = require('../src/sandbox/services/sandbox.service.ts')
 const { SnapshotManager } = require('../src/sandbox/managers/snapshot.manager.ts')
 const { Sandbox } = require('../src/sandbox/entities/sandbox.entity.ts')
 const { RunnerAdapterKvm } = require('../src/sandbox/runner-adapter/runnerAdapter.kvm.ts')
+const { JobService } = require('../src/sandbox/services/job.service.ts')
+// Absent on revisions before the durable create record, where the regressions below must fail on behavior.
+const recordFile = fileURLToPath(new URL('../src/sandbox/services/kvm-create-record.service.ts', import.meta.url))
+const { KvmCreateRecordService } = existsSync(recordFile) ? require(recordFile) : {}
 if (!process.env.KVM_PROVIDER_DIR) throw new Error('Set KVM_PROVIDER_DIR to a local Provider checkout')
 const { createProviderServer } = await import(pathToFileURL(resolve(process.env.KVM_PROVIDER_DIR, 'server.mjs')))
 
@@ -74,6 +80,32 @@ async function fixture(t, callTimeoutMs) {
   return { connect, provider }
 }
 
+// Supports the plain values and the IsNull() and Not() operators that the create record uses.
+const matches = (row, criteria) =>
+  Object.entries(criteria).every(([key, expected]) => {
+    if (expected?.type === 'isNull') return row[key] == null
+    if (expected?.type === 'not') return row[key] !== expected.value
+    return row[key] === expected
+  })
+
+function jobTable() {
+  const rows = new Map()
+  return {
+    rows,
+    findOneBy: async ({ id }) => (rows.has(id) ? Object.assign(Object.create(rows.get(id)), rows.get(id)) : null),
+    insert: async (job) => {
+      if (rows.has(job.id)) throw Object.assign(new Error('duplicate key'), { code: '23505' })
+      rows.set(job.id, Object.assign(Object.create(Object.getPrototypeOf(job)), job))
+    },
+    update: async (criteria, change) => {
+      const row = rows.get(criteria.id)
+      if (!row || !matches(row, criteria)) return { affected: 0 }
+      Object.assign(row, change)
+      return { affected: 1 }
+    },
+  }
+}
+
 // Real manager, actions, adapter and HTTP. Only persistence, locks and lookup services are in memory.
 function controlPlane(adapter, overrides = {}) {
   const runner = { id: 'runner', apiVersion: 'kvm-v1', region: 'test', state: 'ready' }
@@ -89,15 +121,18 @@ function controlPlane(adapter, overrides = {}) {
   const snapshot = { ref: template, sandboxClass: row.sandboxClass }
   let lock
   const writes = []
-  const update = async (id, { updateData }) => {
+  const update = async (id, { updateData, whereCondition = {} }) => {
     assert.equal(id, row.id)
+    assert.ok(matches(row, whereCondition), 'conditional update lost')
     writes.push(updateData)
     Object.assign(row, updateData).enforceInvariants()
     return row
   }
+  const jobs = jobTable()
   const deps = {
-    logger: { error: () => undefined, warn: () => undefined, debug: () => undefined },
-    sandboxRepository: { findOneOrFail: async () => row, update, updateWhere: update },
+    logger: { error: () => undefined, warn: () => undefined, debug: () => undefined, log: () => undefined },
+    sandboxRepository: { findOneOrFail: async () => row, find: async () => [row], update, updateWhere: update },
+    kvmCreateRecordService: KvmCreateRecordService && new KvmCreateRecordService(jobs),
     redisLockProvider: {
       lock: async (_, __, code) => {
         lock = code
@@ -113,6 +148,9 @@ function controlPlane(adapter, overrides = {}) {
         assert.equal(id, runner.id)
         return runner
       },
+      findOne: async (id) => (id === runner.id ? runner : null),
+      findAllNotReady: async (apiVersion) =>
+        runner.apiVersion === apiVersion && runner.state !== 'ready' ? [runner] : [],
       getRunnerApiVersion: async () => runner.apiVersion,
     },
     runnerAdapterFactory: {
@@ -122,20 +160,87 @@ function controlPlane(adapter, overrides = {}) {
       },
     },
     snapshotService: { getSnapshotByName: async () => snapshot },
-    organizationService: { findOne: async () => ({}) },
+    organizationService: { findOne: async () => ({}), assertOrganizationIsNotSuspended: () => undefined },
     sandboxActivityService: { getLastActivityAt: async () => new Date() },
     configService: { get: () => undefined },
   }
   const manager = Object.assign(Object.create(SandboxManager.prototype), deps, {
+    activeJobs: new Set(),
     sandboxStartAction: Object.assign(Object.create(SandboxStartAction.prototype), deps),
     sandboxDestroyAction: Object.assign(Object.create(SandboxDestroyAction.prototype), deps),
   })
   const service = Object.assign(Object.create(SandboxService.prototype), deps, {
     findOneByIdOrName: async () => row,
     eventEmitter: { emit: () => true },
+    sandboxForkRepository: { find: async () => [], findOne: async () => null, count: async () => 0 },
+    regionService: { findOne: async () => ({ id: runner.region }) },
+    quotaChecks: 0,
+    validateOrganizationQuotas: async () => {
+      service.quotaChecks++
+      return {}
+    },
   })
-  return { row, runner, snapshot, deps, writes, service, sync: () => manager.syncInstanceState(row.id) }
+  return {
+    row,
+    runner,
+    snapshot,
+    deps,
+    writes,
+    service,
+    manager,
+    jobs,
+    sync: () => manager.syncInstanceState(row.id),
+    // Moves the persisted start of the create past its deadline.
+    passDeadline: () => {
+      const past = new Date(Date.now() - 16 * 60_000)
+      for (const job of jobs.rows.values()) {
+        job.createdAt = past
+        if (job.startedAt) job.startedAt = past
+      }
+    },
+  }
 }
+
+// Counts what really reaches the Provider.
+function countRequests(provider) {
+  const count = { POST: 0, GET: 0, DELETE: 0 }
+  provider.server.on('request', (req) => {
+    if (/^\/v1\/sandboxes(\/[^/]+)?$/.test(req.url)) count[req.method]++
+  })
+  return count
+}
+
+// Replaces the host worker's create. Other operations keep the stub's behavior.
+function onWorkerCreate(provider, handler) {
+  const call = provider.worker.call.bind(provider.worker)
+  const count = { creates: 0 }
+  provider.worker.call = async (op, ...args) => {
+    if (op !== 'create') return call(op, ...args)
+    count.creates++
+    return handler(() => call(op, ...args))
+  }
+  return count
+}
+
+async function refusedAdapter() {
+  const server = createServer()
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const { port } = server.address()
+  await new Promise((done) => server.close(done))
+  const adapter = new RunnerAdapterKvm()
+  await adapter.init({ apiUrl: `http://127.0.0.1:${port}/`, apiKey: 'fixture-a', cpu: 4, memoryGiB: 4, diskGiB: 20 })
+  return adapter
+}
+
+function assertExpired({ row }) {
+  assert.equal(row.state, 'error')
+  assert.equal(row.pending, false)
+  assert.equal(row.recoverable, true)
+  assert.equal(row.runnerId, 'runner')
+  assert.match(row.errorReason, /outcome is still unknown/)
+}
+
+const workerError = (code, status = 500) => Object.assign(new Error(code), { code, status })
 
 test('review: manager converges after 504 on the original runner, ID and key', async (t) => {
   const { connect, provider } = await fixture(t, 200)
@@ -170,14 +275,281 @@ test('review: manager converges after 504 on the original runner, ID and key', a
   await sync() // the manager alone must reconcile the late result
   assert.equal((await adapter.sandboxInfo(row.id)).state, 'started')
   assert.equal(row.state, 'started')
-  assert.deepEqual(statuses, [504, 201])
+  assert.deepEqual(statuses, [504])
   assert.equal(row.runnerId, 'runner')
   assert.equal(
     writes.some((change) => change.state === 'error'),
     false,
   )
   assert.equal(creates, 1)
-  assert.ok(keys.length >= 2 && keys.every((key) => key === row.id))
+  assert.deepEqual(keys, [row.id]) // sent once; the late result comes from GET
+})
+
+test('create: repeated 503 stays undecided, then expires and can be deleted', async (t) => {
+  const { connect, provider } = await fixture(t)
+  const adapter = await connect()
+  const plane = controlPlane(adapter)
+  const { row, sync, service } = plane
+  const requests = countRequests(provider)
+  const worker = onWorkerCreate(provider, async () => {
+    throw workerError('HOST_WORKER_UNAVAILABLE', 503)
+  })
+  for (let i = 0; i < 21; i++) await sync()
+  assert.equal(row.pending, true)
+  assert.equal(row.desiredState, 'started')
+  assert.equal(requests.POST, 1)
+  assert.equal(worker.creates, 1)
+  await assert.rejects(service.destroy(row.id, row.organizationId), /in progress/i)
+
+  plane.passDeadline()
+  await sync()
+  assertExpired(plane)
+  const before = { ...requests }
+  await sync()
+  assert.deepEqual(requests, before) // no automatic work after the deadline
+
+  await service.destroy(row.id, row.organizationId)
+  assert.equal(row.state, 'destroying')
+  await sync()
+  assert.equal(row.state, 'destroyed')
+  assert.equal((await adapter.sandboxInfo(row.id)).state, 'destroyed')
+  assert.equal(requests.POST, 1)
+})
+
+test('create: a failure after 504 is never created again and is not released by 404', async (t) => {
+  const { connect, provider } = await fixture(t, 100)
+  const plane = controlPlane(await connect())
+  const { row, sync, service } = plane
+  const requests = countRequests(provider)
+  const worker = onWorkerCreate(provider, async () => {
+    await delay(145)
+    throw workerError('DISK_CREATE_FAILED')
+  })
+  await sync()
+  await delay(200)
+  for (let i = 0; i < 3; i++) await sync()
+  assert.equal(worker.creates, 1)
+  assert.equal(requests.POST, 1)
+  assert.equal(row.pending, true)
+
+  plane.passDeadline()
+  await sync()
+  assertExpired(plane)
+  await assert.rejects(service.recover(row.id, {}), { status: 409 })
+  assertExpired(plane)
+
+  await service.destroy(row.id, row.organizationId)
+  await sync()
+  assert.equal(row.state, 'destroying')
+  assert.equal(row.pending, true)
+  assert.equal(row.runnerId, 'runner')
+  assert.equal(requests.POST, 1)
+})
+
+test('create: an explicit failure with verified cleanup is final and deletable', async (t) => {
+  const { connect, provider } = await fixture(t)
+  const { row, sync, service } = controlPlane(await connect())
+  const requests = countRequests(provider)
+  const worker = onWorkerCreate(provider, async () => {
+    throw workerError('DISK_CREATE_FAILED')
+  })
+  await sync()
+  await sync()
+  assert.equal(row.state, 'error')
+  assert.equal(row.recoverable, false)
+  assert.match(row.errorReason, /DISK_CREATE_FAILED/)
+  assert.equal(worker.creates, 1)
+  assert.equal(requests.POST, 1)
+  await service.destroy(row.id, row.organizationId)
+  await sync()
+  assert.equal(row.state, 'destroyed')
+})
+
+test('create: an explicit failure without verified cleanup is not released by 404', async (t) => {
+  const { connect, provider } = await fixture(t)
+  const adapter = await connect()
+  const { row, deps, sync, service } = controlPlane(adapter)
+  const call = provider.worker.call.bind(provider.worker)
+  let broken = true
+  provider.worker.call = async (op, ...args) => {
+    if (op === 'create') throw workerError('DISK_CREATE_FAILED')
+    if (broken && ['destroy', 'rollback_create'].includes(op)) throw workerError('DISK_BUSY')
+    return call(op, ...args)
+  }
+  await sync()
+  assert.equal(row.state, 'error')
+  assert.equal(row.recoverable, false)
+  assert.equal((await adapter.sandboxInfo(row.id)).state, 'error')
+  await service.destroy(row.id, row.organizationId)
+  await sync()
+  deps.runnerAdapterFactory.create = async () => connect('fixture-b')
+  await sync()
+  assert.equal(row.state, 'destroying')
+  assert.equal(row.pending, true)
+  deps.runnerAdapterFactory.create = async () => adapter
+  broken = false
+  await sync()
+  assert.equal(row.state, 'destroyed')
+})
+
+test('create: a refused connection after 504 stays undecided until the runner answers', async (t) => {
+  const { connect, provider } = await fixture(t, 100)
+  const adapter = await connect()
+  const { row, deps, sync, writes } = controlPlane(adapter)
+  const requests = countRequests(provider)
+  const { promise, resolve: release } = Promise.withResolvers()
+  onWorkerCreate(provider, async (create) => {
+    await promise
+    return create()
+  })
+  await sync()
+  release()
+  const refused = await refusedAdapter()
+  deps.runnerAdapterFactory.create = async () => refused
+  await sync()
+  assert.equal((await adapter.sandboxInfo(row.id)).state, 'started')
+  assert.notEqual(row.state, 'error')
+  assert.equal(row.pending, true)
+  deps.runnerAdapterFactory.create = async () => adapter
+  await sync()
+  assert.equal(row.state, 'started')
+  assert.equal(row.pending, false)
+  assert.equal(requests.POST, 1)
+  assert.equal(
+    writes.some((change) => change.state === 'error'),
+    false,
+  )
+})
+
+test('create: a connection refused before anything was sent keeps the right to send once', async (t) => {
+  const { connect, provider } = await fixture(t)
+  const adapter = await connect()
+  const { row, deps, sync } = controlPlane(adapter)
+  const requests = countRequests(provider)
+  const refused = await refusedAdapter()
+  deps.runnerAdapterFactory.create = async () => refused
+  await sync()
+  assert.equal(row.state, 'unknown')
+  assert.equal(row.pending, true)
+  deps.runnerAdapterFactory.create = async () => adapter
+  await sync()
+  assert.equal(row.state, 'started')
+  assert.equal(requests.POST, 1)
+})
+
+test('create: an offline runner still reaches the deadline and recovers in place', async (t) => {
+  const { connect, provider } = await fixture(t, 100)
+  const adapter = await connect()
+  const plane = controlPlane(adapter)
+  const { row, runner, deps, manager, sync, service, jobs } = plane
+  const requests = countRequests(provider)
+  onWorkerCreate(provider, async (create) => {
+    await delay(145)
+    return create()
+  })
+  await sync()
+  const refused = await refusedAdapter()
+  runner.state = 'unresponsive'
+  deps.runnerAdapterFactory.create = async () => refused
+  assert.equal(typeof manager.syncOfflineKvmCreates, 'function', 'nothing scans offline KVM runners')
+  await manager.syncOfflineKvmCreates()
+  assert.equal(row.pending, true)
+  plane.passDeadline()
+  await manager.syncOfflineKvmCreates()
+  assertExpired(plane)
+  const record = jobs.rows.get(row.id)
+  assert.equal(record.runnerId, 'runner')
+  assert.equal(record.resourceId, row.id)
+  assert.equal(JSON.parse(record.payload).idempotencyKey, row.id)
+  await assert.rejects(service.recover(row.id, {}), { status: 409 })
+  assertExpired(plane)
+
+  await delay(200)
+  runner.state = 'ready'
+  deps.runnerAdapterFactory.create = async () => adapter
+  await service.recover(row.id, {})
+  assert.equal(row.state, 'started')
+  assert.equal(row.desiredState, 'started')
+  assert.equal(row.errorReason, null)
+  assert.equal(row.recoverable, false)
+  assert.equal(row.runnerId, 'runner')
+  assert.equal(service.quotaChecks, 1)
+  assert.equal(requests.POST, 1)
+})
+
+test('create: deletion after expiry waits for the original runner', async (t) => {
+  const { connect, provider } = await fixture(t, 100)
+  const adapter = await connect()
+  const plane = controlPlane(adapter)
+  const { row, deps, sync, service } = plane
+  onWorkerCreate(provider, async (create) => {
+    await delay(145)
+    return create()
+  })
+  const refused = await refusedAdapter()
+  await sync()
+  deps.runnerAdapterFactory.create = async () => refused
+  plane.passDeadline()
+  await sync()
+  assertExpired(plane)
+  await service.destroy(row.id, row.organizationId)
+  for (const target of [refused, await connect('fixture-b')]) {
+    deps.runnerAdapterFactory.create = async () => target
+    await sync()
+    assert.equal(row.state, 'destroying')
+    assert.equal(row.pending, true)
+    assert.equal(row.runnerId, 'runner')
+  }
+  await delay(200)
+  assert.equal((await adapter.sandboxInfo(row.id)).state, 'started')
+  deps.runnerAdapterFactory.create = async () => adapter
+  await sync()
+  assert.equal(row.state, 'destroyed')
+  assert.equal((await adapter.sandboxInfo(row.id)).state, 'destroyed')
+})
+
+test('create records are not stale jobs, and only KVM rows survive the seven-day cleanup', async () => {
+  const { deps, service } = controlPlane({})
+  const lookup = { redisLockProvider: { lock: async () => true, unlock: async () => undefined } }
+  const failed = []
+  const job = (id, payload) => ({ id, type: 'CREATE_SANDBOX', getPayload: () => payload })
+  const batches = [[job('record', { kvmCreate: true }), job('stale', {})], []]
+  await Object.assign(Object.create(JobService.prototype), deps, lookup, {
+    jobRepository: { find: async () => batches.shift() ?? [] },
+    updateJobStatus: async (id) => failed.push(id),
+  }).handleStaleJobs()
+  assert.deepEqual(failed, ['stale'])
+
+  const criteria = []
+  service.sandboxRepository = { delete: async (where) => (criteria.push(where), { affected: 0 }) }
+  service.redisLockProvider = lookup.redisLockProvider
+  for (const runners of [[], [{ id: 'runner' }]]) {
+    service.runnerRepository = { find: async () => runners }
+    await service.cleanupStaleErrorSandboxes()
+  }
+  assert.deepEqual(Object.keys(criteria[0]), ['state', 'desiredState', 'updatedAt'])
+  assert.equal(criteria[1].runnerId.type, 'or') // null, or not a KVM runner
+})
+
+test('non-KVM create keeps its failure and delete semantics', async () => {
+  let creates = 0
+  const { row, runner, service, sync, jobs } = controlPlane(
+    {
+      createSandbox: async () => {
+        creates++
+        throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })
+      },
+    },
+    { sandboxClass: 'windows' },
+  )
+  runner.apiVersion = '2'
+  await sync()
+  assert.equal(row.state, 'error')
+  assert.equal(creates, 1)
+  assert.equal(jobs.rows.size, 0)
+  await service.destroy(row.id, row.organizationId)
+  assert.equal(row.state, 'error')
+  assert.equal(row.desiredState, 'destroyed')
 })
 
 test('review: manager requires a tombstone, not a routing or ownership 404', async (t) => {

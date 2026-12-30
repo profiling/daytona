@@ -78,7 +78,7 @@ export interface RunnerAdapter {
 
   runnerInfo(signal?: AbortSignal): Promise<RunnerInfo>
 
-  sandboxInfo(sandboxId: string): Promise<RunnerSandboxInfo>
+  sandboxInfo(sandboxId: string, signal?: AbortSignal): Promise<RunnerSandboxInfo>
   createSandbox(
     sandbox: Sandbox,
     snapshotRef: string,

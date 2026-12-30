@@ -563,11 +563,7 @@ export class SnapshotManager implements TrackableJobExecutions, OnApplicationShu
   }
 
   async handleSnapshotRunnerStatePullingSnapshot(snapshotRunner: SnapshotRunner, runner: Runner) {
-    if (runner.apiVersion === 'kvm-v1') {
-      snapshotRunner.state = SnapshotRunnerState.READY
-      await this.snapshotRunnerRepository.save(snapshotRunner)
-      return
-    }
+    // KVM has no registry pull. Verify the local sealed template before marking its ref READY.
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     try {
       await runnerAdapter.getSnapshotInfo(snapshotRunner.snapshotRef)

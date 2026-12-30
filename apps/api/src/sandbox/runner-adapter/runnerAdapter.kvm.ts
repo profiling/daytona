@@ -25,6 +25,7 @@ import { SandboxState } from '../enums/sandbox-state.enum'
 import { SandboxClass } from '../enums/sandbox-class.enum'
 import { BackupState } from '../enums/backup-state.enum'
 import { RunnerApiError } from '../errors/runner-api-error'
+import { SnapshotStateError } from '../errors/snapshot-state-error'
 
 const isDebugEnabled = process.env.DEBUG === 'true'
 
@@ -50,6 +51,27 @@ export interface KvmExecTaskResult {
   refused?: string
   error?: string
   result?: unknown
+  truncated?: boolean
+  stdoutTruncated?: boolean
+  stderrTruncated?: boolean
+  runAs?: string
+  simulated?: boolean
+}
+
+function unsupported(field: string): never {
+  throw new RunnerApiError(`KVM runner (kvm-v1) does not support ${field}`, 400, 'UNSUPPORTED_FIELD')
+}
+
+// Organization.sandboxMetadata and sandboxName are control-plane labels, not guest settings.
+// Do not accept additional metadata (e.g. volume mounts) or silently weaken an egress policy.
+function validateMetadata(metadata: Record<string, string> = {}, sandbox?: Sandbox): void {
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key === 'organizationName') continue
+    if (key === 'organizationId' && (!sandbox || value === sandbox.organizationId)) continue
+    if (key === 'sandboxName' && sandbox && value === sandbox.name) continue
+    if (key === 'limitNetworkEgress' && value === 'false') continue
+    unsupported('metadata or network policy')
+  }
 }
 
 /**
@@ -59,6 +81,7 @@ export interface KvmExecTaskResult {
  * and maps Daytona's sandbox lifecycle operations to the KVM Provider v1 HTTP contract:
  *   - GET    /v1/health
  *   - GET    /v1/info
+ *   - GET    /v1/templates
  *   - POST   /v1/sandboxes
  *   - GET    /v1/sandboxes/:id
  *   - POST   /v1/sandboxes/:id/start
@@ -206,7 +229,7 @@ export class RunnerAdapterKvm implements RunnerAdapter {
         currentAllocatedCpu: Math.round((this.runner?.cpu ?? 0) * ratio),
         currentAllocatedMemoryGiB: Math.round((this.runner?.memoryGiB ?? 0) * ratio),
         currentAllocatedDiskGiB: Math.round((this.runner?.diskGiB ?? 0) * ratio),
-        currentStartedSandboxes: activeSlots,
+        currentStartedSandboxes: data.startedSlots ?? activeSlots,
         currentSnapshotCount: 0,
       }
     }
@@ -232,28 +255,33 @@ export class RunnerAdapterKvm implements RunnerAdapter {
   async createSandbox(
     sandbox: Sandbox,
     snapshotRef: string,
-    _registry?: DockerRegistry,
-    _entrypoint?: string[],
+    registry?: DockerRegistry,
+    entrypoint?: string[],
     metadata?: { [key: string]: string },
     _otelEndpoint?: string,
     skipStart?: boolean,
   ): Promise<StartSandboxResponse | undefined> {
-    if (sandbox.sandboxClass && sandbox.sandboxClass !== SandboxClass.WINDOWS) {
-      throw new Error(`KVM runner (kvm-v1) only supports sandboxClass "windows", got "${sandbox.sandboxClass}"`)
+    if (sandbox.sandboxClass !== SandboxClass.WINDOWS) {
+      throw new RunnerApiError('KVM runner (kvm-v1) only supports sandboxClass "windows"', 400, 'UNSUPPORTED_FIELD')
     }
+    // Snapshot.ref is the exact sealed template ID, never a display name, registry ref or implicit default.
+    if (!snapshotRef?.trim()) throw new RunnerApiError('KVM template ID is required', 400, 'UNSUPPORTED_TEMPLATE')
+    if (skipStart) unsupported('skipStart') // Creating and then stopping would still boot the guest.
+    if (registry || entrypoint?.length) unsupported('registry or entrypoint')
+    if (Object.keys(sandbox.env ?? {}).length) unsupported('env')
+    if (sandbox.volumes?.length) unsupported('volumes')
+    if (sandbox.networkBlockAll || sandbox.networkAllowList || sandbox.linkedSandboxId) unsupported('network settings')
+    if (sandbox.osUser && sandbox.osUser !== 'daytona') unsupported('custom OS user')
+    if (sandbox.public) unsupported('public access')
+    validateMetadata(metadata, sandbox)
 
     const payload = {
       id: sandbox.id,
-      name: sandbox.name,
-      template: snapshotRef || undefined,
+      template: snapshotRef,
       cpu: sandbox.cpu,
-      memoryGiB: sandbox.mem,
-      diskGiB: sandbox.disk,
-      env: sandbox.env,
-      metadata,
-      organizationId: sandbox.organizationId,
-      sandboxClass: SandboxClass.WINDOWS,
-      skipStart: Boolean(skipStart),
+      memory: sandbox.mem,
+      disk: sandbox.disk,
+      gpu: sandbox.gpu ?? 0,
     }
 
     const response = await this.httpClient.post('/v1/sandboxes', payload, {
@@ -261,14 +289,6 @@ export class RunnerAdapterKvm implements RunnerAdapter {
         'Idempotency-Key': sandbox.id,
       },
     })
-
-    // Align skipStart semantics: if provider creates in started/running state despite skipStart=true,
-    // explicitly stop it so provider state does not conflict with Daytona's STOPPED record.
-    const createdState = this.mapProviderState(response.data?.state ?? response.data?.sandbox?.state)
-    if (skipStart && createdState === SandboxState.STARTED) {
-      await this.stopSandbox(sandbox.id, false)
-      return undefined
-    }
 
     const daemonVersion = response.data?.daemonVersion ?? response.data?.sandbox?.daemonVersion
     if (!daemonVersion) {
@@ -280,15 +300,14 @@ export class RunnerAdapterKvm implements RunnerAdapter {
 
   async startSandbox(
     sandboxId: string,
-    authToken: string,
+    _authToken: string,
     metadata?: { [key: string]: string },
     skipStart?: boolean,
   ): Promise<StartSandboxResponse | undefined> {
-    const response = await this.httpClient.post(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/start`, {
-      authToken,
-      metadata,
-      skipStart: Boolean(skipStart),
-    })
+    if (skipStart) unsupported('skipStart')
+    validateMetadata(metadata)
+    // v1 has no toolbox daemon or session. Only the runner Bearer header belongs on this request.
+    const response = await this.httpClient.post(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/start`)
     const daemonVersion = response.data?.daemonVersion ?? response.data?.sandbox?.daemonVersion
     if (!daemonVersion) {
       return undefined
@@ -298,9 +317,8 @@ export class RunnerAdapterKvm implements RunnerAdapter {
   }
 
   async stopSandbox(sandboxId: string, force?: boolean): Promise<void> {
-    await this.httpClient.post(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/stop`, {
-      force: Boolean(force),
-    })
+    if (force) unsupported('force stop')
+    await this.httpClient.post(`/v1/sandboxes/${encodeURIComponent(sandboxId)}/stop`)
   }
 
   async destroySandbox(sandboxId: string): Promise<void> {
@@ -338,27 +356,25 @@ export class RunnerAdapterKvm implements RunnerAdapter {
       requestConfig,
     )
 
-    const data = response.data?.task ?? response.data ?? {}
-    return {
-      taskId: data.taskId ?? data.id,
-      status: data.status ?? (data.refused ? 'refused' : 'completed'),
-      exitCode: data.exitCode,
-      stdout: data.stdout,
-      stderr: data.stderr,
-      refused: data.refused,
-      error: data.error,
-      result: data.result,
-    }
+    return this.taskResult(response.data?.task ?? response.data)
   }
 
   async getTaskStatus(sandboxId: string, taskId: string): Promise<KvmExecTaskResult> {
     const response = await this.httpClient.get(
       `/v1/sandboxes/${encodeURIComponent(sandboxId)}/tasks/${encodeURIComponent(taskId)}`,
     )
-    const data = response.data?.task ?? response.data ?? {}
+    return this.taskResult(response.data?.task ?? response.data, taskId)
+  }
+
+  private taskResult(data: Partial<KvmExecTaskResult> & { id?: string } = {}, taskId?: string): KvmExecTaskResult {
     return {
       taskId: data.taskId ?? data.id ?? taskId,
-      status: data.status ?? (data.refused ? 'refused' : 'unknown'),
+      status: data.status ?? (data.refused ? 'rejected' : 'unknown'),
+      truncated: data.truncated,
+      stdoutTruncated: data.stdoutTruncated,
+      stderrTruncated: data.stderrTruncated,
+      runAs: data.runAs,
+      simulated: data.simulated,
       exitCode: data.exitCode,
       stdout: data.stdout,
       stderr: data.stderr,
@@ -387,22 +403,39 @@ export class RunnerAdapterKvm implements RunnerAdapter {
   }
 
   async pullSnapshot(
-    _snapshotName: string,
-    _registry?: DockerRegistry,
-    _destinationRegistry?: DockerRegistry,
-    _destinationRef?: string,
-    _newTag?: string,
-    _sandboxClass?: SandboxClass,
+    snapshotName: string,
+    registry?: DockerRegistry,
+    destinationRegistry?: DockerRegistry,
+    destinationRef?: string,
+    newTag?: string,
+    sandboxClass?: SandboxClass,
   ): Promise<void> {
-    // KVM runners use pre-sealed local VM templates rather than pulling container snapshots
-    return
+    if (
+      registry ||
+      destinationRegistry ||
+      destinationRef ||
+      newTag ||
+      (sandboxClass && sandboxClass !== SandboxClass.WINDOWS)
+    ) {
+      unsupported('registry pull or retag')
+    }
+    // A sealed template cannot be pulled. Only an already admitted template can satisfy the request.
+    await this.getSnapshotInfo(snapshotName)
   }
 
-  async snapshotExists(_snapshotRef: string): Promise<boolean> {
-    return true
+  async snapshotExists(snapshotRef: string): Promise<boolean> {
+    if (!snapshotRef?.trim()) return false
+    const { data } = await this.httpClient.get('/v1/templates')
+    return data.items.some(
+      (item: { id: string; os: string; admitted: boolean }) =>
+        item.id === snapshotRef && item.os === 'windows' && item.admitted === true,
+    )
   }
 
   async getSnapshotInfo(snapshotName: string): Promise<RunnerSnapshotInfo> {
+    if (!(await this.snapshotExists(snapshotName))) {
+      throw new SnapshotStateError('KVM template not found or not admitted')
+    }
     return {
       name: snapshotName,
       sizeGB: 0,

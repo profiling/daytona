@@ -308,6 +308,8 @@ export class SandboxStartAction extends SandboxAction {
     } else {
       const snapshot = await this.snapshotService.getSnapshotByName(sandbox.snapshot, sandbox.organizationId)
       if (runner.apiVersion === 'kvm-v1') {
+        const adapter = await this.runnerAdapterFactory.create(runner)
+        await adapter.getSnapshotInfo(snapshot.ref)
         await this.runnerService.createSnapshotRunnerEntry(runner.id, snapshot.ref, SnapshotRunnerState.READY)
       } else {
         await this.runnerService.createSnapshotRunnerEntry(
